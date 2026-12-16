@@ -1,4 +1,0 @@
-﻿[
-  {"gap": "formula representation", "detail": "No <math> element / source-formulas.xml in the snapshot", "impact": "formula-level LaTeX, derivation and numeric re-computation cannot be produced"},
-  {"gap": "pixel-level source", "detail": "No figures or numeric tables in this snapshot", "impact": "no numeric re-computation of reported metrics"}
-]

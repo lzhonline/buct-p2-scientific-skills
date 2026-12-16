@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Validate the 5 local Skill submission packages against the competition resource rules.
+"""Validate exactly the 10 official BUCT Period-2 Skill packages.
 Read-only checks; writes nothing except stdout JSON.
 """
 import json
@@ -11,9 +11,27 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # bohrium/buct-p2
 SUBS = os.path.join(ROOT, "submissions")
+EXPECTED = (
+    "challenge-a0e888fa", "challenge-c0e1e220", "challenge-9562cc8d", "agent-6aefb2fd",
+    "challenge-c6011c12", "challenge-f2630d48", "challenge-aa714625",
+    "ppt-c7b80f0d", "ppt-6ad93034", "ppt-710fbc72",
+)
+PRIMARY = {
+    "challenge-a0e888fa": ("clean_data.py",),
+    "challenge-c0e1e220": ("statcheck.py",),
+    "challenge-9562cc8d": ("figtool.py",),
+    "agent-6aefb2fd": ("analyze.py",),
+    "challenge-c6011c12": ("style_registry.py",),
+    "challenge-f2630d48": ("labelcheck.py",),
+    "challenge-aa714625": ("export_artwork.py",),
+    "ppt-c7b80f0d": ("slidetool.py", "evidence_map.py"),
+    "ppt-6ad93034": ("slidetool.py", "evidence_map.py"),
+    "ppt-710fbc72": ("slidetool.py", "evidence_map.py"),
+}
 TEXT_EXT = {".md", ".txt", ".py", ".json", ".csv", ".yaml", ".yml", ".toml", ".svg", ".xml"}
 FORBIDDEN_DIRS = {".selftest_tmp", "__pycache__", "_selftest_tmp", ".git", ".pytest_cache"}
 PLACEHOLDER = re.compile(r"\b(TODO|TBD|FIXME|XXX|your[-_]token|REPLACE[-_]ME|<your)\b")
+SECRET = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|sk-[A-Za-z0-9_-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
 
 
 def check_dir(pkg):
@@ -42,6 +60,8 @@ def check_dir(pkg):
                 content = ""
             if PLACEHOLDER.search(content):
                 problems.append("placeholder token in %s: %s" % (rel, PLACEHOLDER.search(content).group(0)))
+            if SECRET.search(content):
+                problems.append("possible credential in %s" % rel)
             files.append({"rel": rel, "size": size})
     n = len(files)
     total = sum(f["size"] for f in files)
@@ -66,9 +86,12 @@ def check_dir(pkg):
                 problems.append("frontmatter name invalid")
             if not re.search(r"^description:\s*\S", fm, re.M):
                 problems.append("frontmatter description missing")
-    for need in ("README.md", "SUBMISSION.md"):
+    for need in ("README.md", "SUBMISSION.md", os.path.join("examples", "minimal_example.md")):
         if not os.path.exists(os.path.join(pkg, need)):
             problems.append("%s missing" % need)
+    for primary in PRIMARY.get(os.path.basename(pkg), ()):
+        if not os.path.isfile(os.path.join(pkg, "scripts", primary)):
+            problems.append("primary script missing: scripts/%s" % primary)
     sp2 = os.path.join(pkg, "SUBMISSION.md")
     if os.path.exists(sp2):
         t = open(sp2, encoding="utf-8").read()
@@ -90,13 +113,14 @@ def check_dir(pkg):
 
 
 def main():
-    out = []
-    for pkg in sorted(os.listdir(SUBS)):
-        p = os.path.join(SUBS, pkg)
-        if os.path.isdir(p):
-            out.append(check_dir(p))
-    ok = all(not r["problems"] for r in out)
-    print(json.dumps({"ok": ok, "packages": out}, ensure_ascii=False, indent=2))
+    actual = sorted(name for name in os.listdir(SUBS) if os.path.isdir(os.path.join(SUBS, name)))
+    missing = sorted(set(EXPECTED) - set(actual))
+    unexpected = sorted(set(actual) - set(EXPECTED))
+    out = [check_dir(os.path.join(SUBS, pkg)) for pkg in EXPECTED if pkg in actual]
+    ok = not missing and not unexpected and len(out) == 10 and all(not r["problems"] for r in out)
+    print(json.dumps({"ok": ok, "expected_count": 10, "actual_count": len(actual),
+                      "missing_packages": missing, "unexpected_packages": unexpected,
+                      "packages": out}, ensure_ascii=False, indent=2))
     return 0 if ok else 1
 
 

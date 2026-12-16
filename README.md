@@ -1,97 +1,128 @@
-# 玻尔科学空间 × 北京化工大学分站 · Period 2 备赛目录（本地完成，未提交）
+# 玻尔科学空间 × 北京化工大学分站 · Period 2 Skills
 
-**状态**：5 个 Skill 提交包已在本地建好并通过自检、独立回归与契约校验；已建立本地 Git 仓库。**没有向比赛平台提交任何内容**。按你的选择，GitHub 授权与远端创建暂缓，因此当前没有真实 `GITHUB_URL.txt`，也不编造链接。
+本仓库按北化分站官网的 **10 个正式 challenge ID** 组织提交包：数据分析 4 题、科研绘图 3 题、学术 PPT 3 题。10 个包均已完成本地实现、独立合成回归、主脚本自检、资源合规和文档/CLI 一致性检查。
 
-## 1. Period 2 与 challenge 的对应关系
+**当前没有向比赛平台提交，没有运行正式隐藏案例，也没有平台分数或 baseline 对照结果。GitHub 远端授权暂缓，因此尚未推送，未生成 `GITHUB_URL.txt`。**
 
-官方指南写 Period 2 方向为「科研数据分析、科研绘图、学术 PPT」，时间 2026-12-14–12-20；在公开渠道（Playground 挑战页、报名页）能查到的 12 月跨赛道 challenge 共 5 个，我按这 5 个各做了一个 Skill：
+官方总页：<https://play.bohrium.com/station/buct/p2>
 
-| challenge | 方向 | Skill 名 | 主脚本 | 本地自检 |
-|---|---|---|---|---|
-| `agent-6aefb2fd` | 多步骤数据分析（含 Excel 等表格） | `multistep-data-analysis` | `scripts/analyze.py` | 通过 |
-| `challenge-1bd90d8a` | 科研数据图表生成与编辑（SVG/PNG/PDF） | `scientific-data-figure-studio` | `scripts/figtool.py` | 通过 |
-| `challenge-20870c35` | 学术汇报内容组织（模板/讲稿/问答页） | `evidence-mapped-academic-slides` | `scripts/slidetool.py` | 通过（需 `python-pptx`；渲染需 LibreOffice） |
-| `challenge-f35e4ca5` | 科研图表解析（原图 + 全部原表） | `scientific-chart-parsing` | `scripts/chartparse.py` | 通过 |
-| `challenge-7c37626c` | 公式解析与数学推理（JATS/MathML） | `formula-structure-and-verification` | `scripts/formula_tool.py` | 通过 |
+## 1. 官方题目与本地提交包
 
-> 这是基于公开信息的对应假设：Playground 的 Period 2 列表是客户端渲染的，我没能完整抓取；请以你登录后页面上实际列出的 challenge 为准。若有新增或改名，可按同一结构补一个包。
+| 官方 challenge | 题目 | 本地主脚本 | 主要交付能力 |
+|---|---|---|---|
+| `challenge-a0e888fa` | [科研数据清洗与处理](https://play.bohrium.com/challenge/challenge-a0e888fa/guide) | `clean_data.py` | 数据字典规则、非填补清洗、单位转换、异常/重复检测、行级 lineage、质量报告一致性 |
+| `challenge-c0e1e220` | [统计分析与结果解读](https://play.bohrium.com/challenge/challenge-c0e1e220/guide) | `statcheck.py` | 描述统计、参数/非参数检验、效应量、置信区间、假设诊断、Holm 校正和审慎解释 |
+| `challenge-9562cc8d` | [科研数据可视化](https://play.bohrium.com/challenge/challenge-9562cc8d/guide) | `figtool.py` | 图型与编码规范、聚合/误差线、对数轴、SVG 编辑、manifest 逐图元回溯源数据 |
+| `agent-6aefb2fd` | [多步骤数据分析 Agent](https://play.bohrium.com/challenge/agent-6aefb2fd/guide) | `analyze.py` | CSV/XLSX/SQLite、多表来源、清洗、统计、图形和报告的多步编排 |
+| `challenge-c6011c12` | [G01 系列图素材与风格统一](https://play.bohrium.com/challenge/challenge-c6011c12/guide) | `style_registry.py` | 共享 reference、asset→stage 映射、系列样式注册、节点/方向保留和真实图稿交付流程 |
+| `challenge-f2630d48` | [G04 文字修正与中英双语排版](https://play.bohrium.com/challenge/challenge-f2630d48/guide) | `labelcheck.py` | 精确替换计划、目标语言约束、局部图像编辑流程、逐标签与非目标区域审计 |
+| `challenge-aa714625` | [S06 规范导出与文件检查](https://play.bohrium.com/challenge/challenge-aa714625/guide) | `export_artwork.py` | 从 `make_figure()` 真实导出 TIFF/PDF/EPS，实测格式、尺寸、DPI、色彩/压缩并生成 `preflight.json` |
+| `ppt-c7b80f0d` | [论文转学术 PPT](https://play.bohrium.com/challenge/ppt-c7b80f0d/guide) | `slidetool.py` + `evidence_map.py` | 论文主线重构、页级 claim、论文图表/页码定位、讲稿与页面分离、可编辑演示稿 |
+| `ppt-6ad93034` | [学术 PPT 生成与编辑](https://play.bohrium.com/challenge/ppt-6ad93034/guide) | `slidetool.py` + `evidence_map.py` | 局部编辑、图表证据绑定、逐轮 diff、版本记录、回退点和渲染检查 |
+| `ppt-710fbc72` | [学术 PPT 模板与格式适配](https://play.bohrium.com/challenge/ppt-710fbc72/guide) | `slidetool.py` + `evidence_map.py` | 真实 master/layout/placeholder 继承、全册一致性、等比图片、溢出和导出审计 |
 
-## 2. 每个提交包里有什么（各 7 个文本文件，共约 70–100 KiB）
+此前误放入仓库的其他赛事 ID 已从当前 `submissions/` 移除；Git 历史仍保留其代码，不计入北化 10 题。
+
+## 2. 提交包结构
+
+每包含 7–8 个 UTF-8 文本文件：
 
 ```text
-submissions/<challenge_id>/
-├── SKILL.md                     # YAML frontmatter(name/description) + 运行契约 + 标准流程 + 异常规则
-├── README.md                    # 脚本接口、输入规格、输出结构、适用边界
-├── SUBMISSION.md                # 好任务 / 好作品 / 好效果
-├── examples/minimal_example.md  # 最小调用示例（合成数据，非正式案例）
+submissions/<official_challenge_id>/
+├── SKILL.md                     # name/description frontmatter + 运行契约 + 标准流程 + 异常处理
+├── README.md                    # 接口、输入输出、依赖、适用边界和自查
+├── SUBMISSION.md                # 好任务 / 好作品 / 好效果（仅写真实本地验证）
+├── examples/minimal_example.md  # 合成输入的最小调用示例
 └── scripts/
-    ├── <tool>.py                # 确定性工具 + --self-test
-    ├── verify_contract.py       # result.json 契约守卫（保留 output_contract 字段、列未映射字段、查疑似密钥）
-    └── finalize_result.py       # 由 results_bundle.json 组装 result.json 并校验
+    ├── <tool>.py                # 题目专用工具，提供 --self-test
+    ├── verify_contract.py       # 契约、产物、状态和疑似密钥检查
+    └── finalize_result.py       # 初始 partial 回退与最终原子化 result.json 组装
 ```
 
-共同设计：只依赖 Python 标准库（`analyze.py`/`figtool.py` 用 numpy/Pillow/matplotlib；`slidetool.py` 需 python-pptx）；不联网；保留 `case_id` 与全部 `output_contract` 字段；没有依据的字段以 `null` 保留键位并列入 `fields_unmapped`，而不是编造；`status` 允许 `partial` / `insufficient_evidence`。
+PPT 包另有 `evidence_map.py`；清洗和统计包各保留一份自包含 `analyze.py`。每包均可独立复制到 `/app/submission`，不依赖仓库外个人路径。
 
-## 3. 在官方运行环境中的用法（每个 Skill 相同骨架）
+## 3. 官方运行契约
+
+每个 `SKILL.md` 均要求：
+
+1. 读取 `/input/case.json`、`/input/task.md` 和实际材料，先列出 `output_contract` 字段。
+2. 中间文件写 `/app/work`，实际结果和可编辑产物写 `/app/output`。
+3. 启动即运行 `finalize_result.py --init`，生成字段完整的 `status=partial` 回退结果。
+4. 执行题目专用流程，保留来源定位、规则、日志、版本和不确定性；没有完成的工作不得写成成功。
+5. 最终用 `finalize_result.py --bundle` 原子更新 `/app/output/result.json`，保留 `case_id` 和全部原始契约字段。
+6. `success` 存在未映射字段时由守卫拒绝；缺失软件、视觉验收或科学依据时使用 `partial` 或 `insufficient_evidence`。
+
+通用骨架：
 
 ```bash
-cat /input/task.md; cat /input/case.json
 python /skills/weekly-skill/scripts/verify_contract.py --print-fields --case /input/case.json
-# 启动即保存一个 status=partial、字段完整的保底结果，避免超时后无产物
-python /skills/weekly-skill/scripts/finalize_result.py --case /input/case.json --out /app/output --init
-# 按 SKILL.md 的“标准流程”运行对应工具，中间产物写 /app/work，最终产物写 /app/output
+python /skills/weekly-skill/scripts/finalize_result.py \
+  --case /input/case.json --out /app/output --init
+# 按对应 SKILL.md 完成真实任务
 python /skills/weekly-skill/scripts/finalize_result.py \
   --case /input/case.json --out /app/output --bundle /app/work/results_bundle.json
 ```
 
-## 4. 本地验证（`tests/` 与 `demo_outputs/`）
+S06 使用官方指定位置参数接口：
 
-一键复现（全部为合成测试，不访问正式案例）：
+```bash
+python /skills/weekly-skill/scripts/export_artwork.py \
+  /input/requirements.json /input/figure_script.py /app/output
+```
+
+## 4. 本地验证
+
+安装开发依赖并运行：
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python tests/run_all_tests.py
+python -B tests/run_all_tests.py
 ```
 
-当前全量结果为 **14/14 通过**：6 套独立回归审计、5 个 Skill 自检、契约守卫自检、提交资源合规检查和文档/CLI 一致性检查。CI 配置见 `.github/workflows/tests.yml`。独立回归覆盖：
+若默认 Python 没有 `python-pptx`，可显式指定：
 
-- 数据分析：CSV/SQLite/XLSX、全数值及 Iris 式混合类型无表头、缺失与非有限值、多表来源、常量列、精确 OLS、$F=0$ 的 ANOVA 右尾概率（8 项）。
-- 科研绘图：聚合/SE、多系列与对数轴、跨 `tspan` 结构保留编辑、箱线/热图和篡改检测（4 组）。
-- 学术汇报：布局拒绝、图片几何、adapt 清旧留图、计划漂移/错图/溢出检测、PDF 有而 PNG 缺失时非零退出、无渲染器诚实失败（5 项）。
-- 图表解析：非法轴、log 目标、颜色重叠、边界点、实心柱与同色误差线分离、系列文件名防碰撞、一对一容差匹配与零分母（7 项）。
-- 公式解析：命名空间、分段矩阵、组合上下标、根式/对数、相邻标识符与 invisible times、SI 换算、非负绝对差和异常输入（6 项）。
-- 契约交付：启动 `--init` 先生成 `partial` 结果；所有契约字段保留，未知字段为 `null`；`success` 存在未映射字段时拒绝通过；最终 bundle 替换；五包共享脚本哈希一致（4 项）。
+```bash
+python -B tests/run_all_tests.py --slides-python "D:\path\to\python.exe"
+```
 
-原有端到端自检与演示结果：
-  - `chartparse`：合成曲线 `y=2x+1` 标定残差 ≈1e-14、6/6 点提取，最大误差 0.048 数据单位，与原表核对一致；PIL 手绘折线演示 11/11 点、最大绝对差 0.0333 mV。
-  - `figtool`：3 根聚合柱（12 行源数据）>manifest 元素与源行一一对应；SVG 编辑 2/2 操作生效；`validate` 0 mismatch。
-  - `formula_tool`：`E = m c²` 解析并复算为 8.9876e16（量纲 `kg*m^2*s^-2`）；`m + s` 量纲不一致被报错；无 `<math>` 的快照返回 `n_formulas=0` 与提示；符号定义区分 `source_defined`/`not_reported`。
-  - `slidetool`：4 页正文 + 1 页隐藏问答备答；从 2 页起始稿改编并通过 `audit`（0 error / 0 warning）；本机无 LibreOffice 时 `render` 诚实返回 2。
-- **端到端演示**（`demo_outputs/`，全部为合成案例，`result.json` 均通过 `verify_contract`）：
-  - `data-analysis`：`success`（46 行清洗后；ANOVA p=0.0161/Holm 0.0321；报告+3 图+表）；
-  - `figures`：`partial`（编辑后的 SVG 与 manifest 已交付；本机无 SVG 渲染器，edited PNG/PDF 未生成，旧导出件没有冒充编辑结果；源数据直出版本的 SVG/PNG/PDF 由自检覆盖）；
-  - `chart-parsing`：`success`（11/11 点；与表最大差 0.0333）；
-  - `formula-analysis`：`success`；`formula-missing`：`insufficient_evidence`（无公式表示时不补写）；
-  - `presentations`：`partial`（deck 与 audit 完成；缺 PDF/PNG 预览，需装有 LibreOffice 的评测环境渲染）。
-- **提交合规检查**（`tests/validate_submissions.py`）：5 个包均 `ok=True`——每个 7 个 UTF-8 文本文件、单文件 <500 KB、总量 <2 MB、无符号链接、无二进制、frontmatter 合法、无占位符，各脚本 `--help` 均返回 0；合计 35 个文件、约 412 KiB。校验和文档检查使用 `python -B`，不会自行生成 `__pycache__`。
-- **文档与 CLI 一致性**（`tests/check_doc_flags.py`）：5 个包的 `SKILL.md` / `README.md` 中出现的所有 `--flag` 均能在对应脚本（含子命令）的 `--help` 中找到，`ok=True`。
-- 复现演示：`tests/make_demo_cases.py`（生成合成输入，需带 python-pptx/Pillow 的 Python）→ 按 `demo_outputs/*/result.json` 对应命令运行（`demo_outputs` 里保留了 bundle 文件）。测试脚本只作本地验证，不属于提交包。
+当前 **18/18 检查通过**：
 
-## 5. 尚未完成 / 需要你决定
+- 7 套回归审计：通用多步数据分析、可视化引擎、PPT 引擎、契约、新数据题、新绘图题、新 PPT 题。
+- 9 个主脚本自检：`analyze`、`clean_data`、`statcheck`、`figtool`、`style_registry`、`labelcheck`、`export_artwork`、`slidetool`、`verify_contract`。
+- 2 个全局检查：10 个官方 ID 与提交资源合规、文档参数与实际 CLI 一致。
 
-1. **提交**：没有使用任何 Playground token，也没有安装 Playground CLI；提交需要你的账号登录。确认后我可以把某一或多个包交给你（或按你的环境补 `GITHUB_URL.txt` 的仓库地址）。
-2. **真实隐藏案例**：3 个正式案例只在评测时可见；所有验证都来自合成数据与自检。`SUBMISSION.md` 只写本地自检结果，没有平台分数或对照结论。
-3. **配对 challenge**：请以 Playground 上 Period 2 实际列出的 challenge 为准核对上面的 5 个 ID；若官方页面把多个方向合并或另有任务，目录结构和脚本可复用，只需改 `SKILL.md` 的流程与 `output_contract` 适配。
-4. **打包注意**：提交时只取 `submissions/<challenge_id>/` 下 7 个文本文件；不要带 `.selftest_tmp`、`__pycache__`（本地已清空，但再次运行自检会重新生成 `scripts/__pycache__`，打包前删掉）。
-5. **第三方教程提醒**：附件里的第三方 playbook 让把 API Key 粘贴给 Agent 并自动提交；官方指南把这类内容标为历史参考，且提示不要在提示词/截图/仓库中暴露密钥。
-6. **GitHub 远端**：已按 `buct-p2-scientific-skills`、公开 Public 准备本地材料；你选择暂缓授权，因此未创建远端仓库、未推送，也未写 `GITHUB_URL.txt`。本地仓库可先提交并打包，之后完成授权再推送。
+新增回归重点包括：
+
+- 清洗：0 与缺失区分、禁止源值填补、单位量纲、真实 key 冲突、重复合并、行级 lineage、报告重算一致。
+- 统计：Welch/Student/配对检验、ANOVA、Mann–Whitney、效应量与区间、零方差、缺失排除和 Holm 重算。
+- G01/G04：路径逃逸、素材数量与 stage 冲突、目标语言、精确标签、重叠/遮挡和非目标变化。
+- S06：真实 TIFF/PDF/EPS 导出与实测，尺寸/DPI/文件上限错误，以及 EPS 透明要求失败。
+- PPT：证据定位、重复/缺失来源、备注复读、版本元数据、页数上限、布局和图片几何、渲染失败退出码。
+
+全部测试均为合成输入。测试通过不代表正式案例科学结论、图像视觉质量或平台对照得分。G01/G04 的实际生图、PPT 的外部渲染和 S06 的外部印前软件兼容性必须在有相应工具的环境中另行验收。
+
+## 5. 提交资源合规
+
+`tests/validate_submissions.py` 固定校验上述 10 个 ID，缺失或出现额外目录都会失败。当前结果：
+
+- **10/10 包通过，75 个文本文件，总计约 888 KiB**。
+- 单包 7–8 个文件；单文件低于 500 KB、单包低于 2 MB。
+- 无二进制、符号链接、缓存、占位符或疑似凭据。
+- `SKILL.md` frontmatter、`README.md`、`SUBMISSION.md`、最小示例和必需主脚本齐全。
+- 所有脚本 `--help` 返回 0；10 份共享契约助手逐字节一致。
+
+正式提交时只选择对应 `submissions/<challenge_id>/`，不要把整个仓库、测试输入或演示产物作为 Skill 包上传。每个包取得真实公开 GitHub 地址后，再在其根目录加入 `GITHUB_URL.txt`。
 
 ## 6. 目录地图
 
 ```text
 bohrium/buct-p2/
-├── README.md                 # 本文件
-├── submissions/              # 5 个可提交的 Skill 包（每包 7 个文本文件）
-├── tests/                    # 合成输入生成、合规检查、文档/CLI 一致性检查（不提交）
-└── demo_outputs/             # 合成端到端运行产物（含 result.json）
+├── submissions/              # 官网 10 个 challenge 的独立提交包
+├── tests/                    # 合成回归、CLI/契约/资源检查、演示输入生成
+├── demo_outputs/             # 早期通用引擎的合成端到端演示，不是正式答案
+├── requirements-dev.txt      # 本地测试依赖
+├── .github/workflows/        # 推送后运行的合成测试 CI（当前尚未推送）
+└── README.md
 ```
+
+比赛提交和 GitHub 推送仍需单独操作；本仓库不会自动执行这些动作。

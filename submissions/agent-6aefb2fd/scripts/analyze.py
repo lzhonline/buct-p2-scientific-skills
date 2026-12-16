@@ -339,6 +339,19 @@ def sniff_delimiter(sample):
         return ","
 
 
+def normalize_header_option(value):
+    """Normalize an explicit header rule without treating arbitrary text as false."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("present", "true", "yes", "1", "header"):
+            return True
+        if text in ("absent", "false", "no", "0", "headerless", "none"):
+            return False
+    raise ValueError("header must be true/false, present/absent, or null")
+
+
 def is_blank(value):
     """True only for an actually empty cell, not a textual missing sentinel."""
     return value is None or str(value).strip() == ""
@@ -364,14 +377,16 @@ def parse_number(s):
     return value if math.isfinite(value) else None
 
 
-def _matrix_to_table(matrix):
+def _matrix_to_table(matrix, header=None):
     """Convert a rectangular-ish matrix without losing blank rows or extra cells.
 
-    UCI exports are often headerless.  Besides an all-numeric first row, recognise
-    mixed numeric/categorical data (for example Iris: four numbers plus a class
-    label) when subsequent rows exhibit the same per-column numeric pattern.
-    This remains an explicit heuristic and is returned in metadata and logs.
+    ``header`` may explicitly be True/False. Otherwise UCI exports are inferred
+    as headerless from all-numeric rows or a mixed numeric/categorical pattern.
+    A single numeric column is headerless only when following rows corroborate
+    the numeric type, so its first observation is never silently made a header.
     """
+    if header not in (None, True, False):
+        raise ValueError("header must be true, false, or null")
     matrix = list(matrix)
     first = next((i for i, row in enumerate(matrix)
                   if any(not is_blank(cell) for cell in row)), None)
@@ -379,28 +394,36 @@ def _matrix_to_table(matrix):
         return {"columns": [], "rows": [], "raw_row_count": 0, "header_present": None}
     first_row = list(matrix[first])
     first_numeric = [not is_missing(cell) and parse_number(cell) is not None for cell in first_row]
+    following = [list(row) for row in matrix[first + 1:]
+                 if any(not is_blank(cell) for cell in row)][:5]
     headerless = len(first_row) >= 2 and all(first_numeric)
     inference = ""
+    if len(first_row) == 1 and all(first_numeric) and following:
+        following_numeric = [parse_number(row[0]) is not None for row in following
+                             if row and not is_missing(row[0])]
+        if following_numeric and all(following_numeric):
+            headerless = True
+            inference = "single-column first row and all comparable following rows were numeric"
     if not headerless and len(first_row) >= 2 and any(first_numeric):
-        following = [list(row) for row in matrix[first + 1:]
-                     if any(not is_blank(cell) for cell in row)][:5]
-        if following:
-            comparisons = 0
-            agreements = 0
-            for j, first_is_num in enumerate(first_numeric):
-                observed = []
-                for row in following:
-                    if j < len(row) and not is_missing(row[j]):
-                        observed.append(parse_number(row[j]) is not None)
-                if not observed:
-                    continue
-                # Majority type over up to five observed rows; ties go to non-numeric.
-                expected_num = sum(observed) > len(observed) / 2.0
-                comparisons += 1
-                agreements += int(expected_num == first_is_num)
-            if comparisons >= 2 and agreements == comparisons:
-                headerless = True
-                inference = "first-row numeric/categorical pattern matched all comparable columns in up to five following rows"
+        comparisons = 0
+        agreements = 0
+        for j, first_is_num in enumerate(first_numeric):
+            observed = []
+            for row in following:
+                if j < len(row) and not is_missing(row[j]):
+                    observed.append(parse_number(row[j]) is not None)
+            if not observed:
+                continue
+            # Majority type over up to five observed rows; ties go to non-numeric.
+            expected_num = sum(observed) > len(observed) / 2.0
+            comparisons += 1
+            agreements += int(expected_num == first_is_num)
+        if comparisons >= 2 and agreements == comparisons:
+            headerless = True
+            inference = "first-row numeric/categorical pattern matched all comparable columns in up to five following rows"
+    if header is not None:
+        headerless = not header
+        inference = "explicit header=%s" % str(header).lower()
     if headerless and not inference:
         inference = "all cells in the multi-column first row were numeric"
     data_start = first if headerless else first + 1
@@ -429,13 +452,13 @@ def _matrix_to_table(matrix):
     return result
 
 
-def load_csv_like(path):
+def load_csv_like(path, header=None):
     text, enc = read_text_lossless(path)
     lines = text.splitlines()
     sample = "\n".join(lines[:20])
     delim = sniff_delimiter(sample) if sample else ","
     rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-    table = _matrix_to_table(rows)
+    table = _matrix_to_table(rows, header=header)
     table.update({"encoding": enc, "delimiter": delim})
     return table
 

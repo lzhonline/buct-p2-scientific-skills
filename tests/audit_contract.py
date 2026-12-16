@@ -88,6 +88,7 @@ class ContractFinalizerTests(unittest.TestCase):
                 path = os.path.join(ROOT, "submissions", pkg, "scripts", name)
                 with open(path, "rb") as f:
                     digests.append(hashlib.sha256(f.read()).hexdigest())
+            self.assertEqual(len(digests), 10, "expected one helper copy per official BUCT package")
             self.assertEqual(len(set(digests)), 1, name)
 
 

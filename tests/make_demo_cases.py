@@ -231,8 +231,6 @@ def make_slides():
 def main():
     make_data_analysis()
     make_figures()
-    make_chart_parsing()
-    make_formula()
     make_slides()
     print("demo cases written under", CASES)
 

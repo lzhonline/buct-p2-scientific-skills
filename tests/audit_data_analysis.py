@@ -107,6 +107,21 @@ class AnalysisAuditTests(unittest.TestCase):
         self.assertEqual(ragged["columns"], ["a", "b", "column_3"])
         self.assertEqual(ragged["rows"][0]["column_3"], "3")
 
+    def test_single_numeric_column_preserves_first_observation_and_explicit_header(self):
+        path = os.path.join(self.base, "single_numeric.csv")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("10\n20\n30\n")
+        table = analyze.load_csv_like(path)
+        self.assertFalse(table["header_present"])
+        self.assertEqual(table["raw_row_count"], 3)
+        self.assertEqual([row["column_1"] for row in table["rows"]], ["10", "20", "30"])
+        headed = analyze.load_csv_like(path, header=True)
+        self.assertTrue(headed["header_present"])
+        self.assertEqual(headed["columns"], ["10"])
+        self.assertEqual(headed["raw_row_count"], 2)
+        explicit = analyze.load_csv_like(path, header=False)
+        self.assertEqual(explicit["raw_row_count"], 3)
+
     def test_mixed_iris_like_headerless_and_explicit_header(self):
         headerless = os.path.join(self.base, "iris_headerless.csv")
         with open(headerless, "w", encoding="utf-8") as handle:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Focused synthetic regressions for challenge-1bd90d8a/scripts/figtool.py.
+"""Focused synthetic regressions for challenge-9562cc8d/scripts/figtool.py.
 
 These are local audit cases only; they are not official competition cases or scores.
 """
@@ -17,7 +17,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCRIPTS = os.path.join(ROOT, "submissions", "challenge-1bd90d8a", "scripts")
+SCRIPTS = os.path.join(ROOT, "submissions", "challenge-9562cc8d", "scripts")
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 import figtool  # noqa: E402
@@ -200,6 +200,26 @@ def test_box_and_heatmap_validation(tmp):
             "heatmap_missing_cells_null": True, "heatmap_tamper_detected": True}
 
 
+def test_single_observation_error_bars_rejected(tmp):
+    data = os.path.join(tmp, "single_groups.csv")
+    write_csv(data, ["group", "value"], [["A", 10], ["B", 12]])
+    spec = {"chart": "bar", "title": "Single observations", "x": "group", "y": ["value"]}
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            run_plot(tmp, "undefined_sd", data, spec)
+            raise AssertionError("n=1 sample SD was silently accepted")
+        except ValueError as exc:
+            assert "undefined for n=1" in str(exc), exc
+    _out, manifest = run_plot(tmp, "single_no_error", data, dict(spec, error="none"))
+    assert manifest["validation"]["ok"]
+    assert all(e["n"] == 1 and e["error_kind"] is None for e in manifest["elements"])
+    tampered = copy.deepcopy(manifest)
+    tampered["elements"][0].update({"error_kind": "sd", "error": 0.0})
+    report = figtool.validate_manifest(tampered, data)
+    assert not report["ok"] and any("undefined for n=1" in e for e in report["errors"]), report
+    return {"n1_sd_se_rejected": True, "explicit_none_succeeds": True, "validator_rejects_zero_sd": True}
+
+
 def main():
     tmp = figtool.vk.selftest_dir("audit_figtool_")
     checks = {
@@ -207,6 +227,7 @@ def main():
         "multiseries_log_line": test_multiseries_log_line(tmp),
         "structure_preserving_text_edit": test_structure_preserving_text_edit(tmp),
         "box_heatmap_validation": test_box_and_heatmap_validation(tmp),
+        "single_observation_errors": test_single_observation_error_bars_rejected(tmp),
     }
     print(json.dumps({"ok": True, "synthetic_only": True, "tmp": tmp, "checks": checks},
                      ensure_ascii=False, indent=2))

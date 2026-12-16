@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Offline regression tests for challenge-20870c35/scripts/slidetool.py.
+"""Offline regression tests for ppt-710fbc72/scripts/slidetool.py.
 
 All decks and images are synthetic test fixtures, not formal challenge cases.
 """
@@ -10,6 +10,7 @@ import argparse
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,8 +22,8 @@ from pptx.util import Inches, Pt
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "submissions" / "challenge-20870c35" / "scripts" / "slidetool.py"
-SPEC = importlib.util.spec_from_file_location("challenge_20870c35_slidetool", MODULE_PATH)
+MODULE_PATH = ROOT / "submissions" / "ppt-710fbc72" / "scripts" / "slidetool.py"
+SPEC = importlib.util.spec_from_file_location("ppt_710fbc72_slidetool", MODULE_PATH)
 slidetool = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(slidetool)
 
@@ -97,6 +98,30 @@ class SlideToolAuditTests(unittest.TestCase):
         self.write_plan(missing_plan)
         with self.assertRaisesRegex(FileNotFoundError, "missing.png"):
             self.build("missing-figure.pptx")
+
+    def test_relative_figure_root_is_shared_by_build_and_audit(self):
+        relative_plan = copy.deepcopy(self.plan)
+        relative_plan["slides"][1]["figure"]["path"] = "figure.png"
+        self.write_plan(relative_plan)
+        other_cwd = self.work / "different-cwd"
+        other_cwd.mkdir()
+        previous = os.getcwd()
+        try:
+            os.chdir(other_cwd)
+            out = self.work / "relative-root.pptx"
+            rc = slidetool.cmd_build(argparse.Namespace(
+                plan=str(self.plan_path), template=str(self.template), out=str(out),
+                start=None, keep_template_slides=False, root=str(self.work)))
+            self.assertEqual(rc, 0)
+            audit_out = self.work / "relative-audit.json"
+            rc = slidetool.cmd_audit(argparse.Namespace(
+                pptx=str(out), plan=str(self.plan_path), out=str(audit_out), root=str(self.work)))
+            self.assertEqual(rc, 0)
+        finally:
+            os.chdir(previous)
+        report = json.loads(audit_out.read_text(encoding="utf-8"))
+        self.assertTrue(report["ok"], report)
+        self.assertTrue(any(shape.name == "Evidence Figure" for shape in Presentation(out).slides[1].shapes))
 
     def test_adapt_clears_starter_text_and_preserves_picture(self):
         start = Presentation()

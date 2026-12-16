@@ -1,0 +1,118 @@
+# 学术 PPT 生成与局部编辑 Skill（ppt-6ad93034）
+
+面向“只改第 3 页这张图”“更新第二组数据，其他不动”“撤销上一轮标题修改”等迭代任务。重点是编辑范围、图表数据绑定、逐轮 diff 与版本回退，而不是论文内容压缩或模板美化。
+
+## 文件与复用边界
+
+```text
+ppt-6ad93034/
+├── SKILL.md / README.md / SUBMISSION.md
+├── examples/minimal_example.md
+└── scripts/
+    ├── evidence_map.py
+    ├── slidetool.py
+    ├── verify_contract.py
+    └── finalize_result.py
+```
+
+`slidetool.py` 负责局部生成、编辑和审计，`evidence_map.py` 负责逐页证据与版本约束，两个契约脚本与 `agent-6aefb2fd` 一致。构建/审计依赖 python-pptx 和 Pillow，真实渲染依赖 LibreOffice + pdftoppm。
+
+## 数据模型：plan 是每轮的可审计事实源
+
+```json
+{
+  "meta": {"title": "Editable seminar", "audience": "research group",
+           "duration_min": 8, "slide_count": 1, "max_slides": 4, "version": "v3"},
+  "change_records": [
+    {"version": "v1", "action": "build", "detail": "初始生成"},
+    {"version": "v2", "parent_version": "v1", "target": "result/chart-7",
+     "action": "update_chart_data", "data": "results.xlsx#Sheet1!B2:C8"},
+    {"version": "v3", "parent_version": "v2", "target": "result/title",
+     "action": "replace_text", "detail": "仅按用户指令改结论标题"}
+  ],
+  "slides": [{
+    "id": "result",
+    "type": "content",
+    "layout": "Title and Content",
+    "title": "更新后的比较结论",
+    "bullets": ["仅显示已绑定的数据"],
+    "claim": "页面结论与当前图表数据一致",
+    "sources": [
+      {"source": "results.xlsx", "locator": "results.xlsx#Sheet1!B2:C8"},
+      {"source": "paper.pdf", "locator": "PDF p.6, Results, Table 2"}
+    ],
+    "evidence": [
+      {"source": "results.xlsx", "locator": "results.xlsx#Sheet1!B2:C8"},
+      {"source": "paper.pdf", "locator": "PDF p.6, Results, Table 2"}
+    ],
+    "notes": "解释本轮数据范围的变化及仍未覆盖的比较，不朗读标题。"
+  }]
+}
+```
+
+每页必须有稳定 ID 和 claim。`sources` 非空，每条有 `source` 与 `locator`。兼容原计划的 `slide_id`、单用的 `evidence`，以及 source 的 `file`/`path` 字段；版本可放顶层 `version`。示例中的 `evidence` 是 `sources` 的等值镜像，供原 slidetool 生成页脚和审计；build/adapt/audit 前必须保留该镜像，两字段不一致会被拒绝。
+
+### 图表定位约定
+
+- Excel：`workbook.xlsx#SheetName!A1:B9`，必要时在 quote/附加记录中说明 series name 和 category/value 列。
+- CSV：`data.csv#series=treated`；数据过滤、排序、单位转换写入 operation/diff。
+- 论文表格：`paper.pdf` + `PDF p.6, Table 2`，用于交叉核对，不代替实际绘图数据文件。
+- 替换原生图表为图片时，记录可编辑性退化，不得仍声称“数据绑定已更新”。
+
+`evidence_map` 验证数据定位的格式与文件存在性，但不能打开 PPTX 关系或 Excel 工作簿核对实际系列公式。该核对必须在局部编辑和逐轮 diff 中另行完成。
+
+## evidence_map CLI 与输出
+
+```bash
+python -B scripts/evidence_map.py validate \
+  --plan versions/v3/plan.json --root /input --out versions/v3/evidence_map.json
+python -B scripts/evidence_map.py --self-test
+```
+
+检查项：
+
+| 类别 | 失败条件 |
+|---|---|
+| stable_ids | id 缺失或重复；只依赖数组顺序不算稳定 ID |
+| claims / sources | claim 为空，sources 缺失/非数组/为空，source 条目缺文件名，或 sources/evidence 镜像漂移 |
+| locators | locator 为空、同页 source+locator 重复，或不含页/图/表/章节/数据文件定位 |
+| source_files | 指定 root 后，本地 source 文件不存在；URL 不做本地存在性检查 |
+| figures | 图片路径缺失/不存在，论文图缺图号来源，数据图缺数据/原图来源，示意图未在 caption 明示 |
+| notes | notes 与正文在空白归一化后完全重复 |
+| version | 缺版本，或 change_records/versions 不是对象数组 |
+| slide_count | slide_count 不一致或超过 max_slides/max_slide_count/page_limit 等上限 |
+
+退出码 0/1/2 分别表示全通过、验证失败、输入或 CLI 错误。JSON 含每页 ID、claim、source/locator/kinds/exists、figure、分类 checks、errors 和 `all_pass`。`scientific_content_verified` 固定为 false；结构通过不等于 claim 被文献支持，也不等于图表实际数据、视觉渲染正确。
+
+## 逐轮 diff 最小结构
+
+```json
+{
+  "version": "v3",
+  "parent_version": "v2",
+  "before_sha256": "...",
+  "after_sha256": "...",
+  "expected_diff": [{"slide_id": "result", "shape": "title"}],
+  "actual_diff": [{"slide_id": "result", "shape": "title",
+                    "before": "旧标题", "after": "更新后的比较结论"}],
+  "unintended_changes": [],
+  "chart_bindings": [{"slide_id": "result", "shape": "chart-7",
+                       "workbook": "results.xlsx", "range": "Sheet1!B2:C8",
+                       "cache_checked": true}],
+  "rollback": {"snapshot": "versions/v2/after.pptx", "verified_sha256": "..."}
+}
+```
+
+实际 diff 超出 expected_diff 时，本轮不合格。回退必须来自真实快照并生成一个新版本节点，保存失败历史，不能改写旧 diff。`slidetool.py` 本身不生成 XML diff 或自动回退；这些记录由 Agent 在 `/app/work/versions` 维护，不能虚构工具能力。
+
+## 完整流程与降级
+
+1. inspect + inventory，保存 v0。
+2. 写 scoped operation 与新版 plan，运行 evidence_map。
+3. 根据范围选择 `build`、完整计划的 `adapt`，或受控局部 python-pptx/XML 编辑。
+4. 核对 chart relationships、内嵌 workbook、缓存、图例和页面 claim。
+5. 生成 actual diff，越界则回到 before 重做。
+6. `slidetool audit`，再 `render` 做真实视觉检查。
+7. 输出最终轮与变更摘要，finalize 校验。
+
+缺少目标对象、原始图表数据、可编辑 chart 或渲染器时，按实际完成程度使用 `partial`/`insufficient_evidence`，列出 remaining_operations。`adapt` 会清空计划未保留的旧占位符，不能只给目标标题就调用；缺省字段不等于“保留原值”。
