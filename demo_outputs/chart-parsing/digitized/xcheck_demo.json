@@ -1,0 +1,98 @@
+{
+  "digitized_csv": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\demo_outputs\\chart-parsing\\digitized\\series_demo.csv",
+  "table": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\tests\\demo_cases\\chart_parsing\\input\\demo_table.csv",
+  "n_pairs": 11,
+  "max_abs_diff": 0.033333333333338544,
+  "max_rel_diff": 0.00512820512820593,
+  "mean_rel_diff": 0.00187524977254749,
+  "pairs": [
+    {
+      "x": 0.0,
+      "digitized": 2.0000000000000036,
+      "table_x": 0.0,
+      "table": 2.0,
+      "abs_diff": 3.552713678800501e-15,
+      "rel_diff": 1.7763568394002505e-15
+    },
+    {
+      "x": 1.0,
+      "digitized": 3.511111111111113,
+      "table_x": 1.0,
+      "table": 3.5,
+      "abs_diff": 0.011111111111112848,
+      "rel_diff": 0.0031746031746036707
+    },
+    {
+      "x": 2.0,
+      "digitized": 5.022222222222226,
+      "table_x": 2.0,
+      "table": 5.0,
+      "abs_diff": 0.022222222222225696,
+      "rel_diff": 0.004444444444445139
+    },
+    {
+      "x": 3.0,
+      "digitized": 6.5333333333333385,
+      "table_x": 3.0,
+      "table": 6.5,
+      "abs_diff": 0.033333333333338544,
+      "rel_diff": 0.00512820512820593
+    },
+    {
+      "x": 4.0,
+      "digitized": 8.000000000000004,
+      "table_x": 4.0,
+      "table": 8.0,
+      "abs_diff": 3.552713678800501e-15,
+      "rel_diff": 4.440892098500626e-16
+    },
+    {
+      "x": 5.0,
+      "digitized": 9.511111111111115,
+      "table_x": 5.0,
+      "table": 9.5,
+      "abs_diff": 0.011111111111114624,
+      "rel_diff": 0.0011695906432752235
+    },
+    {
+      "x": 6.0,
+      "digitized": 11.022222222222226,
+      "table_x": 6.0,
+      "table": 11.0,
+      "abs_diff": 0.022222222222225696,
+      "rel_diff": 0.002020202020202336
+    },
+    {
+      "x": 7.0,
+      "digitized": 12.533333333333339,
+      "table_x": 7.0,
+      "table": 12.5,
+      "abs_diff": 0.033333333333338544,
+      "rel_diff": 0.0026666666666670833
+    },
+    {
+      "x": 8.0,
+      "digitized": 14.000000000000005,
+      "table_x": 8.0,
+      "table": 14.0,
+      "abs_diff": 5.329070518200751e-15,
+      "rel_diff": 3.806478941571965e-16
+    },
+    {
+      "x": 9.0,
+      "digitized": 15.511111111111116,
+      "table_x": 9.0,
+      "table": 15.5,
+      "abs_diff": 0.0111111111111164,
+      "rel_diff": 0.000716845878136542
+    },
+    {
+      "x": 10.0,
+      "digitized": 17.022222222222226,
+      "table_x": 10.0,
+      "table": 17.0,
+      "abs_diff": 0.022222222222225696,
+      "rel_diff": 0.0013071895424838645
+    }
+  ]
+}

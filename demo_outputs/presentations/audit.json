@@ -1,0 +1,46 @@
+{
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "stats": {
+    "visible_slides": 4,
+    "backup_slides": 1,
+    "pace_slides_per_min": 0.5,
+    "notes_duplicate_slides": 0,
+    "slides_without_evidence": 0,
+    "per_slide": [
+      {
+        "slide": 1,
+        "title": "Demo: evidence-mapped talk",
+        "notes_chars": 26,
+        "notes_jaccard": 0.0,
+        "evidence_count": 0,
+        "images": 0
+      },
+      {
+        "slide": 2,
+        "title": "Background: dose and response context",
+        "notes_chars": 29,
+        "notes_jaccard": 0.0,
+        "evidence_count": 1,
+        "images": 1
+      },
+      {
+        "slide": 3,
+        "title": "Result: higher dose shows higher mean response",
+        "notes_chars": 28,
+        "notes_jaccard": 0.0,
+        "evidence_count": 1,
+        "images": 0
+      },
+      {
+        "slide": 4,
+        "title": "Limitations & next steps",
+        "notes_chars": 25,
+        "notes_jaccard": 0.0,
+        "evidence_count": 1,
+        "images": 0
+      }
+    ]
+  }
+}

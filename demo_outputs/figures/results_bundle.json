@@ -1,0 +1,38 @@
+{
+  "status": "partial",
+  "results": {
+    "figures": [
+      {
+        "name": "demo_dose_bar",
+        "svg": "figures/demo_dose_bar.edited.svg",
+        "manifest": "figures/demo_dose_bar.manifest.json"
+      }
+    ],
+    "validation": {
+      "ok": false,
+      "elements_checked": 3,
+      "mismatches": 0,
+      "svg_text_count": 11,
+      "missing_exports": ["png", "pdf"]
+    },
+    "edit_changes": {"applied": 2, "failed": 0}
+  },
+  "sources": [{"file": "dose_response.csv", "locator": "input/dose_response.csv"}],
+  "uncertainty": [
+    "合成示例数据，非正式案例结果。",
+    "编辑后的 SVG 已完成且数值/文字校验无 mismatch；本机缺少 SVG 渲染器，edited PNG/PDF 未生成，因此 status=partial。"
+  ],
+  "change_records": [
+    {"action": "plot", "detail": "source bar chart with mean ± SD; 3 dose groups x 4 replicates -> 3 aggregated elements"},
+    {"action": "edit-svg", "detail": "title and y-axis unit edited in the original DOM (2/2 operations); manifest switched to edited SVG and old validation invalidated"},
+    {"action": "export", "detail": "edited PNG/PDF export failed: no cairosvg/rsvg-convert/inkscape/magick; old exports were not delivered"},
+    {"action": "validate", "detail": "edited SVG text and 3 source aggregates match; missing edited PNG/PDF explicitly reported"}
+  ],
+  "artifacts": [
+    "figures/demo_dose_bar.edited.svg",
+    "figures/demo_dose_bar.manifest.json"
+  ],
+  "overrides": {
+    "summary": "Synthetic demo: generated and source-validated a three-group bar chart, then preserved the SVG structure while editing its title and y-axis text. The edited SVG is delivered; edited PNG/PDF are unavailable because no SVG renderer is installed, so status=partial."
+  }
+}

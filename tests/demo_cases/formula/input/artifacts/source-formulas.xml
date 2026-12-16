@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<article xmlns:m="http://www.w3.org/1998/Math/MathML">
+  <disp-formula id="eq1"><label>(1)</label>
+    <m:math id="f1"><m:mi>E</m:mi><m:mo>=</m:mo><m:mi>m</m:mi><m:msup><m:mi>c</m:mi><m:mn>2</m:mn></m:msup></m:math>
+  </disp-formula>
+  <disp-formula id="eq2"><label>(2)</label>
+    <m:math id="f2"><m:mi>v</m:mi><m:mo>=</m:mo><m:mfrac><m:mrow><m:mi>&#x0394;</m:mi><m:mi>x</m:mi></m:mrow><m:mrow><m:mi>&Delta;</m:mi><m:mi>t</m:mi></m:mrow></m:mfrac></m:math>
+  </disp-formula>
+</article>

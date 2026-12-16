@@ -1,0 +1,26 @@
+{
+  "case_id": "demo-data-001",
+  "title": "Synthetic concrete-like mix demo",
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "n_rows": {
+        "type": "integer"
+      },
+      "group_tests": {
+        "type": "array"
+      },
+      "correlations": {
+        "type": "array"
+      },
+      "figures": {
+        "type": "array"
+      },
+      "report": {
+        "type": "string"
+      }
+    }
+  }
+}

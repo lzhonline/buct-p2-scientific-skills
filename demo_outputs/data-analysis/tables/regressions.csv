@@ -1,0 +1,2 @@
+slope,intercept,r2,n,slope_se,p_value,predictor,outcome
+0.320757,-23.97084,0.031103,43,0.279589,0.257932,water_kg,strength_mpa

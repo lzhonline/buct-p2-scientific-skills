@@ -1,0 +1,212 @@
+{
+  "title": "Demo: edited dose-response title",
+  "chart": "bar",
+  "x": {
+    "column": "dose",
+    "label": "Dose",
+    "unit": ""
+  },
+  "x_scale": "linear",
+  "y_scale": "linear",
+  "series": [
+    {
+      "name": "Response",
+      "column": "response_au",
+      "unit": "a.u.",
+      "n": 12
+    }
+  ],
+  "elements": [
+    {
+      "series": "Response",
+      "x": "0 mg",
+      "value": 10.42,
+      "error": 1.1870130580579132,
+      "error_kind": "sd",
+      "n": 4,
+      "values": [
+        10.11,
+        11.5,
+        8.88,
+        11.19
+      ],
+      "source_rows": [
+        2,
+        3,
+        4,
+        5
+      ],
+      "plot_position": 0.0,
+      "source": {
+        "file": "dose_response.csv",
+        "rows_1based": [
+          2,
+          3,
+          4,
+          5
+        ],
+        "column": "response_au",
+        "aggregate": "mean"
+      }
+    },
+    {
+      "series": "Response",
+      "x": "10 mg",
+      "value": 15.4625,
+      "error": 1.2343790611747547,
+      "error_kind": "sd",
+      "n": 4,
+      "values": [
+        14.69,
+        14.69,
+        17.28,
+        15.19
+      ],
+      "source_rows": [
+        6,
+        7,
+        8,
+        9
+      ],
+      "plot_position": 1.0,
+      "source": {
+        "file": "dose_response.csv",
+        "rows_1based": [
+          6,
+          7,
+          8,
+          9
+        ],
+        "column": "response_au",
+        "aggregate": "mean"
+      }
+    },
+    {
+      "series": "Response",
+      "x": "50 mg",
+      "value": 21.535,
+      "error": 0.6966826154474268,
+      "error_kind": "sd",
+      "n": 4,
+      "values": [
+        20.95,
+        21.88,
+        22.35,
+        20.96
+      ],
+      "source_rows": [
+        10,
+        11,
+        12,
+        13
+      ],
+      "plot_position": 2.0,
+      "source": {
+        "file": "dose_response.csv",
+        "rows_1based": [
+          10,
+          11,
+          12,
+          13
+        ],
+        "column": "response_au",
+        "aggregate": "mean"
+      }
+    }
+  ],
+  "source": {
+    "file": "dose_response.csv"
+  },
+  "warnings": [],
+  "y_label": "Response (a.u., edited)",
+  "name": "demo_dose_bar",
+  "formats": {
+    "svg": "figures/demo_dose_bar.edited.svg",
+    "png": null,
+    "pdf": null
+  },
+  "style": {
+    "font": "DejaVu Sans",
+    "font_size": 10,
+    "figsize": [
+      6.4,
+      4.2
+    ],
+    "palette": [
+      "#4C72B0"
+    ]
+  },
+  "generated_at": "2026-12-16T11:37:55Z",
+  "validation": {
+    "ok": false,
+    "errors": [
+      "format not produced: png",
+      "format not produced: pdf",
+      "last export incomplete: export png failed: [\"cairosvg: No module named 'cairosvg'\", 'rsvg-convert: not found', 'inkscape: not found', 'magick: not found']",
+      "last export incomplete: export pdf failed: [\"cairosvg: No module named 'cairosvg'\", 'rsvg-convert: not found', 'inkscape: not found', 'magick: not found']"
+    ],
+    "warnings": [],
+    "stats": {
+      "elements_checked": 3,
+      "mismatches": 0,
+      "svg_text_count": 11,
+      "svg_texts_sample": [
+        "0 mg",
+        "10 mg",
+        "50 mg",
+        "Dose",
+        "0",
+        "5",
+        "10",
+        "15",
+        "20",
+        "Response (a.u., edited)"
+      ]
+    }
+  },
+  "edit_history": [
+    {
+      "time": "2026-12-16T11:37:56Z",
+      "edit_svg": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\demo_outputs\\figures\\figures\\demo_dose_bar.edited.svg",
+      "changes": [
+        {
+          "op": "set_text",
+          "index": 0,
+          "match": "Demo: dose-response (mean ± SD)",
+          "replace": "Demo: edited dose-response title",
+          "mode": "exact",
+          "applied": 1,
+          "instances": [
+            {
+              "old": "Demo: dose-response (mean ± SD)",
+              "new": "Demo: edited dose-response title"
+            }
+          ]
+        },
+        {
+          "op": "replace_text_all",
+          "index": 1,
+          "from": "Response (a.u.)",
+          "to": "Response (a.u., edited)",
+          "applied": 1,
+          "instances": [
+            {
+              "old": "Response (a.u.)",
+              "new": "Response (a.u., edited)"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "edited_svg": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\demo_outputs\\figures\\figures\\demo_dose_bar.edited.svg",
+  "validated_svg": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\demo_outputs\\figures\\figures\\demo_dose_bar.edited.svg",
+  "last_export": {
+    "src": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\demo_outputs\\figures\\figures\\demo_dose_bar.edited.svg",
+    "outputs": {},
+    "errors": [
+      "export png failed: [\"cairosvg: No module named 'cairosvg'\", 'rsvg-convert: not found', 'inkscape: not found', 'magick: not found']",
+      "export pdf failed: [\"cairosvg: No module named 'cairosvg'\", 'rsvg-convert: not found', 'inkscape: not found', 'magick: not found']"
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "case_id": "demo-formula-001",
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "formulas": {
+        "type": "array"
+      },
+      "symbols": {
+        "type": "array"
+      },
+      "numeric_checks": {
+        "type": "array"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+# Language and diff settings
+* text=auto eol=lf
+
+*.py text diff=python
+*.md text diff=markdown
+*.json text
+*.csv text
+*.xml text
+*.svg text whitespace=-trailing-space
+
+*.png binary
+*.pdf binary
+*.pptx binary

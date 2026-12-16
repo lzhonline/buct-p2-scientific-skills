@@ -1,0 +1,33 @@
+{
+  "status": "success",
+  "results": {
+    "axes": {
+      "x": {"label": "Time", "unit": "h", "scale": "linear"},
+      "y": {"label": "Signal", "unit": "mV", "scale": "linear"}
+    },
+    "series": [
+      {"name": "demo", "mode": "line", "n_points": 11, "n_ok": 11, "csv": "digitized/series_demo.csv"}
+    ],
+    "crosscheck": {"n_pairs": 11, "max_abs_diff": 0.0333, "max_rel_diff": 0.00513, "mean_rel_diff": 0.00188}
+  },
+  "sources": [
+    {"file": "demo_line.png", "locator": "input/demo_line.png; plot_box=[110,70,720,520]"},
+    {"file": "demo_table.csv", "locator": "input/demo_table.csv"}
+  ],
+  "uncertainty": [
+    "合成示例：数字化不确定度约 ±0.022 mV（±0.5 px 对应值）。",
+    "x=0 与 x=10 落在坐标框边界上，匹配像素位于轴线处（on_axis_boundary）。"
+  ],
+  "change_records": [
+    {"action": "calibrate", "detail": "x: 110px->0, 720px->10; y: 520px->0, 70px->20; residual ~7e-15"},
+    {"action": "digitize", "detail": "line mode, color #1f77b4 tol 70, target_x 0..10; 11/11 ok; overlay saved"},
+    {"action": "xcheck", "detail": "nearest-x match against demo_table.csv; max abs diff 0.0333"}
+  ],
+  "artifacts": [
+    "digitized/digitized.json", "digitized/series_demo.csv",
+    "digitized/overlay_matches.png", "digitized/xcheck_demo.json"
+  ],
+  "overrides": {
+    "summary": "Synthetic demo: calibrated linear axes and extracted 11/11 points (y=1.5x+2) from a PIL-drawn chart; max abs diff vs the supplied table is 0.0333 mV."
+  }
+}

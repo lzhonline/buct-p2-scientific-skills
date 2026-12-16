@@ -1,0 +1,5 @@
+﻿{
+  "summary": "Synthetic demo: 46 cleaned rows (1 exact duplicate removed, 3 missing water_kg values kept as missing, 1 IQR outlier flagged). strength_mpa differs across mix groups (one-way ANOVA p=0.0161; Holm p=0.0321). Pearson r(water_kg, strength_mpa)=0.176 is attenuated by the flagged outlier; see report.md for Spearman rho and cleaning log.",
+  "n_rows": 46,
+  "report": "report.md"
+}

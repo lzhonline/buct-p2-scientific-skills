@@ -1,0 +1,16 @@
+{
+  "case_id": "demo-chart-001",
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "series": {
+        "type": "array"
+      },
+      "crosscheck": {
+        "type": "object"
+      }
+    }
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "source_xml": "publisher-source.xml",
+  "n_symbols": 7,
+  "symbols": [
+    {
+      "symbol": "E",
+      "definition": null,
+      "unit": null,
+      "provenance": "not_reported",
+      "evidence": []
+    },
+    {
+      "symbol": "m",
+      "definition": "the rest mass of the particle in kilograms and c is the speed of light in vacuum",
+      "unit": null,
+      "provenance": "source_defined",
+      "evidence": [
+        {
+          "definition": "the rest mass of the particle in kilograms and c is the speed of light in vacuum",
+          "quote": "(1), where m is the rest mass of the particle in kilograms and c is the speed of light in vacuum.",
+          "locator": {
+            "file": "publisher-source.xml",
+            "paragraph_id": "p1"
+          },
+          "provenance": "source_defined"
+        }
+      ]
+    },
+    {
+      "symbol": "c",
+      "definition": "speed of light in vacuum",
+      "unit": null,
+      "provenance": "source_defined",
+      "evidence": [
+        {
+          "definition": "speed of light in vacuum",
+          "quote": "(1), where m is the rest mass of the particle in kilograms and c is the speed of light in vacuum.",
+          "locator": {
+            "file": "publisher-source.xml",
+            "paragraph_id": "p1"
+          },
+          "provenance": "source_defined"
+        }
+      ]
+    },
+    {
+      "symbol": "v",
+      "definition": "the average velocity",
+      "unit": null,
+      "provenance": "source_defined",
+      "evidence": [
+        {
+          "definition": "the average velocity",
+          "quote": "Here v denotes the average velocity;",
+          "locator": {
+            "file": "publisher-source.xml",
+            "paragraph_id": "p2"
+          },
+          "provenance": "source_defined"
+        }
+      ]
+    },
+    {
+      "symbol": "Δ",
+      "definition": null,
+      "unit": null,
+      "provenance": "not_reported",
+      "evidence": []
+    },
+    {
+      "symbol": "x",
+      "definition": null,
+      "unit": null,
+      "provenance": "not_reported",
+      "evidence": []
+    },
+    {
+      "symbol": "t",
+      "definition": null,
+      "unit": null,
+      "provenance": "not_reported",
+      "evidence": []
+    }
+  ]
+}

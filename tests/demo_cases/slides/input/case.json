@@ -1,0 +1,16 @@
+{
+  "case_id": "demo-slides-001",
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "deck": {
+        "type": "string"
+      },
+      "audit": {
+        "type": "object"
+      }
+    }
+  }
+}

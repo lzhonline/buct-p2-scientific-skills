@@ -1,0 +1,64 @@
+{
+  "case_id": "demo-formula-missing-001",
+  "status": "insufficient_evidence",
+  "results": {
+    "formulas": [],
+    "gaps": [
+      "输入快照没有任何公式表示（无 source-formulas.xml 的 <math> 节点），无法给出公式级 LaTeX/推导/数值复算。",
+      "只读取到文本指标：accuracy 0.91（来自 publisher-source.xml 的 p1），未反推公式，也未把未知填 0。"
+    ]
+  },
+  "sources": [
+    {
+      "file": "artifacts/publisher-source.xml",
+      "locator": "p1"
+    }
+  ],
+  "uncertainty": [
+    "公式对象缺失：需要原始论文的公式片段或 MathML 才能完成公式级任务。",
+    "不依据旧学科标签或先验记忆补写公式。"
+  ],
+  "change_records": [
+    {
+      "action": "inventory",
+      "detail": "no formula XML present; only publisher-source.xml with one paragraph"
+    },
+    {
+      "action": "status",
+      "detail": "insufficient_evidence for formula-level derivations/verification"
+    }
+  ],
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "gaps": {
+        "type": "array"
+      }
+    }
+  },
+  "contract_coverage": {
+    "contract_present": true,
+    "fields_expected": [
+      "summary",
+      "gaps"
+    ],
+    "fields_filled": [
+      "summary",
+      "gaps"
+    ],
+    "fields_unmapped": [],
+    "note": "Unmapped fields had no deterministic value; they are reported, never fabricated."
+  },
+  "artifacts": [
+    "gaps.json"
+  ],
+  "generated_at": "2026-12-16T10:19:52Z",
+  "contract_keeper": "verify_contract.py",
+  "summary": "Synthetic missing-branch demo: the snapshot has no formula representation, so formula-level derivations are reported as insufficient_evidence; only the text-stated metric accuracy 0.91 is reported.",
+  "gaps": [
+    "输入快照没有任何公式表示（无 source-formulas.xml 的 <math> 节点），无法给出公式级 LaTeX/推导/数值复算。",
+    "只读取到文本指标：accuracy 0.91（来自 publisher-source.xml 的 p1），未反推公式，也未把未知填 0。"
+  ]
+}

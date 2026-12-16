@@ -1,0 +1,12 @@
+[
+  {
+    "op": "set_text",
+    "match": "Demo: dose-response (mean ± SD)",
+    "replace": "Demo: edited dose-response title"
+  },
+  {
+    "op": "replace_text_all",
+    "from": "Response (a.u.)",
+    "to": "Response (a.u., edited)"
+  }
+]

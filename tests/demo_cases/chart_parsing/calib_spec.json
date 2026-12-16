@@ -1,0 +1,39 @@
+{
+  "image": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\tests\\demo_cases\\chart_parsing\\input\\demo_line.png",
+  "plot_box": [
+    110,
+    70,
+    720,
+    520
+  ],
+  "x": {
+    "scale": "linear",
+    "label": "Time",
+    "unit": "h",
+    "refs": [
+      {
+        "pix": 110,
+        "value": 0
+      },
+      {
+        "pix": 720,
+        "value": 10
+      }
+    ]
+  },
+  "y": {
+    "scale": "linear",
+    "label": "Signal",
+    "unit": "mV",
+    "refs": [
+      {
+        "pix": 520,
+        "value": 0
+      },
+      {
+        "pix": 70,
+        "value": 20
+      }
+    ]
+  }
+}

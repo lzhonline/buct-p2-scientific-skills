@@ -1,0 +1,567 @@
+{
+  "case_id": "demo-data-001",
+  "status": "success",
+  "results": {
+    "case_meta": {
+      "title": "Synthetic concrete-like mix demo",
+      "case_id": "demo-data-001"
+    },
+    "tables": [
+      {
+        "name": "concrete_demo",
+        "source_file": "concrete_demo.csv",
+        "columns": [
+          "id",
+          "mix",
+          "water_kg",
+          "strength_mpa"
+        ],
+        "row_counts": {
+          "raw": 47,
+          "after_empty_drop": 47,
+          "after_dedup": 46,
+          "duplicates_removed": 1
+        },
+        "cleaning_log": [
+          {
+            "rule": "drop_exact_duplicate_rows",
+            "removed": 1,
+            "row_index_1based": [
+              46
+            ],
+            "note": "kept first occurrence; raw snapshot preserved in work/"
+          },
+          {
+            "rule": "flag_outliers_iqr1.5",
+            "column": "strength_mpa",
+            "flagged": 1,
+            "action": "flagged, not removed"
+          }
+        ],
+        "missingness": [
+          {
+            "column": "water_kg",
+            "missing": 3,
+            "rate": 0.065217
+          }
+        ],
+        "outlier_flagged_total": 1,
+        "coercion_issues": [],
+        "profiles": [
+          {
+            "column": "id",
+            "n": 46,
+            "missing": 0,
+            "missing_rate": 0.0,
+            "unique": 46,
+            "dtype": "numeric",
+            "numeric_parse_failures": 0,
+            "min": 1.0,
+            "max": 46.0,
+            "mean": 23.5,
+            "median": 23.5
+          },
+          {
+            "column": "mix",
+            "n": 46,
+            "missing": 0,
+            "missing_rate": 0.0,
+            "unique": 3,
+            "dtype": "categorical/text"
+          },
+          {
+            "column": "water_kg",
+            "n": 46,
+            "missing": 3,
+            "missing_rate": 0.065217,
+            "unique": 40,
+            "dtype": "numeric",
+            "numeric_parse_failures": 0,
+            "min": 160.0,
+            "max": 195.6,
+            "mean": 176.851163,
+            "median": 177.2
+          },
+          {
+            "column": "strength_mpa",
+            "n": 46,
+            "missing": 0,
+            "missing_rate": 0.0,
+            "unique": 46,
+            "dtype": "numeric",
+            "numeric_parse_failures": 0,
+            "min": 13.61,
+            "max": 120.0,
+            "mean": 33.198261,
+            "median": 32.005
+          }
+        ]
+      }
+    ],
+    "descriptive_statistics": [
+      {
+        "group": "ALL",
+        "variable": "water_kg",
+        "n": 43,
+        "mean": 176.851163,
+        "sd": 8.702965,
+        "median": 177.2,
+        "q1": 170.8,
+        "q3": 182.3,
+        "min": 160.0,
+        "max": 195.6
+      },
+      {
+        "group": "ALL",
+        "variable": "strength_mpa",
+        "n": 46,
+        "mean": 33.198261,
+        "sd": 15.556318,
+        "median": 32.005,
+        "q1": 23.5975,
+        "q3": 38.3225,
+        "min": 13.61,
+        "max": 120.0
+      },
+      {
+        "group": "mix=A",
+        "variable": "water_kg",
+        "n": 14,
+        "mean": 176.085714,
+        "sd": 10.386815,
+        "median": 174.4,
+        "q1": 168.95,
+        "q3": 181.05,
+        "min": 160.7,
+        "max": 195.6
+      },
+      {
+        "group": "mix=A",
+        "variable": "strength_mpa",
+        "n": 15,
+        "mean": 25.444,
+        "sd": 8.173627,
+        "median": 23.71,
+        "q1": 20.515,
+        "q3": 29.185,
+        "min": 13.61,
+        "max": 42.26
+      },
+      {
+        "group": "mix=B",
+        "variable": "water_kg",
+        "n": 13,
+        "mean": 176.338462,
+        "sd": 7.199599,
+        "median": 177.2,
+        "q1": 174.3,
+        "q3": 179.7,
+        "min": 163.6,
+        "max": 190.0
+      },
+      {
+        "group": "mix=B",
+        "variable": "strength_mpa",
+        "n": 15,
+        "mean": 32.538667,
+        "sd": 7.798245,
+        "median": 32.06,
+        "q1": 30.075,
+        "q3": 35.12,
+        "min": 19.62,
+        "max": 50.05
+      },
+      {
+        "group": "mix=C",
+        "variable": "water_kg",
+        "n": 16,
+        "mean": 177.9375,
+        "sd": 8.664554,
+        "median": 181.1,
+        "q1": 175.4,
+        "q3": 183.2,
+        "min": 160.0,
+        "max": 189.2
+      },
+      {
+        "group": "mix=C",
+        "variable": "strength_mpa",
+        "n": 16,
+        "mean": 41.08625,
+        "sd": 21.907815,
+        "median": 37.15,
+        "q1": 33.0075,
+        "q3": 41.12,
+        "min": 23.3,
+        "max": 120.0
+      }
+    ],
+    "group_tests": [
+      {
+        "group_var": "mix",
+        "outcome": "water_kg",
+        "method": "One-way ANOVA",
+        "groups": "3 groups (A, B, C)",
+        "statistic": 0.1936,
+        "df": "2,40",
+        "p_value": 0.824735,
+        "mean_diff": null,
+        "p_value_holm": 0.824735,
+        "significant_holm_0.05": false
+      },
+      {
+        "group_var": "mix",
+        "outcome": "strength_mpa",
+        "method": "One-way ANOVA",
+        "groups": "3 groups (A, B, C)",
+        "statistic": 4.5555,
+        "df": "2,43",
+        "p_value": 0.016054,
+        "mean_diff": null,
+        "p_value_holm": 0.032108,
+        "significant_holm_0.05": true
+      }
+    ],
+    "correlations": [
+      {
+        "var1": "water_kg",
+        "var2": "strength_mpa",
+        "n": 43,
+        "pearson_r": 0.1764,
+        "pearson_p": 0.257932,
+        "spearman_rho": 0.7609,
+        "spearman_p": 0.0
+      }
+    ],
+    "regressions": [
+      {
+        "slope": 0.320757,
+        "intercept": -23.97084,
+        "r2": 0.031103,
+        "n": 43,
+        "slope_se": 0.279589,
+        "p_value": 0.257932,
+        "predictor": "water_kg",
+        "outcome": "strength_mpa"
+      }
+    ],
+    "figures": [
+      {
+        "figure": "fig1_group_means",
+        "png": "figures/fig1_group_means.png",
+        "svg": "figures/fig1_group_means.svg",
+        "chart": "bar",
+        "x": "mix",
+        "y": "strength_mpa",
+        "levels": [
+          "B",
+          "C",
+          "A"
+        ],
+        "values": [
+          32.538667,
+          41.08625,
+          25.444
+        ],
+        "sd": [
+          7.798245,
+          21.907815,
+          8.173627
+        ],
+        "source": {
+          "file": "cleaned_table",
+          "columns": [
+            "mix",
+            "strength_mpa"
+          ]
+        }
+      },
+      {
+        "figure": "fig2_scatter_ols",
+        "png": "figures/fig2_scatter_ols.png",
+        "svg": "figures/fig2_scatter_ols.svg",
+        "chart": "scatter",
+        "x": "water_kg",
+        "y": "strength_mpa",
+        "n_points": 43,
+        "pearson_r": 0.1764,
+        "r2": 0.031103,
+        "source": {
+          "file": "cleaned_table",
+          "columns": [
+            "water_kg",
+            "strength_mpa"
+          ]
+        }
+      },
+      {
+        "figure": "fig3_histogram",
+        "png": "figures/fig3_histogram.png",
+        "svg": "figures/fig3_histogram.svg",
+        "chart": "histogram",
+        "x": "water_kg",
+        "n": 43,
+        "source": {
+          "file": "cleaned_table",
+          "columns": [
+            "water_kg"
+          ]
+        }
+      }
+    ],
+    "row_counts": {
+      "concrete_demo": {
+        "raw": 47,
+        "after_empty_drop": 47,
+        "after_dedup": 46,
+        "duplicates_removed": 1
+      }
+    },
+    "warnings": [],
+    "report_path": "report.md"
+  },
+  "sources": [
+    {
+      "file": "case.json",
+      "locator": "input/case.json",
+      "sha256": "fd33b04aa30232f9f53f8746c8204b3a5f1f3061ce7df20463c53599565f5264",
+      "bytes": 478
+    },
+    {
+      "file": "concrete_demo.csv",
+      "locator": "input/concrete_demo.csv",
+      "sha256": "3cee42566d328187a06cd44e87b395a78421d29d9518f57b66f39ef425ad9813",
+      "bytes": 845
+    },
+    {
+      "file": "task.md",
+      "locator": "input/task.md",
+      "sha256": "9716a1eec0dcde3a330a611eb9ff147f06fc6ddd2fad3a91baf0b6d96700d486",
+      "bytes": 197
+    }
+  ],
+  "uncertainty": [
+    "统计检验假设（正态性/方差齐性）未做正态性检验；小样本结论需谨慎。"
+  ],
+  "change_records": [
+    {
+      "time": "2026-12-16T10:18:48Z",
+      "action": "discover",
+      "detail": "3 files, 1 tables"
+    },
+    {
+      "time": "2026-12-16T10:18:48Z",
+      "action": "clean",
+      "detail": "empty-row drop, exact dedup, IQR flagging (non-destructive)"
+    },
+    {
+      "time": "2026-12-16T10:18:48Z",
+      "action": "analyze",
+      "detail": "descriptive, Welch/ANOVA, Pearson/Spearman, OLS, Holm"
+    },
+    {
+      "time": "2026-12-16T10:18:48Z",
+      "action": "render",
+      "detail": "report.md and figures from same metrics dict"
+    }
+  ],
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "n_rows": {
+        "type": "integer"
+      },
+      "group_tests": {
+        "type": "array"
+      },
+      "correlations": {
+        "type": "array"
+      },
+      "figures": {
+        "type": "array"
+      },
+      "report": {
+        "type": "string"
+      }
+    }
+  },
+  "contract_coverage": {
+    "contract_present": true,
+    "fields_expected": [
+      "summary",
+      "n_rows",
+      "group_tests",
+      "correlations",
+      "figures",
+      "report"
+    ],
+    "fields_filled": [
+      "summary",
+      "n_rows",
+      "group_tests",
+      "correlations",
+      "figures",
+      "report"
+    ],
+    "fields_unmapped": [],
+    "note": "Unmapped fields had no deterministic value; they are reported, never fabricated."
+  },
+  "artifacts": [
+    {
+      "path": "tables/descriptive.csv",
+      "kind": "table"
+    },
+    {
+      "path": "tables/group_tests.csv",
+      "kind": "table"
+    },
+    {
+      "path": "tables/correlations.csv",
+      "kind": "table"
+    },
+    {
+      "path": "tables/regressions.csv",
+      "kind": "table"
+    },
+    {
+      "path": "figures/fig1_group_means.png",
+      "kind": "figure"
+    },
+    {
+      "path": "figures/fig1_group_means.svg",
+      "kind": "figure"
+    },
+    {
+      "path": "figures/fig2_scatter_ols.png",
+      "kind": "figure"
+    },
+    {
+      "path": "figures/fig2_scatter_ols.svg",
+      "kind": "figure"
+    },
+    {
+      "path": "figures/fig3_histogram.png",
+      "kind": "figure"
+    },
+    {
+      "path": "figures/fig3_histogram.svg",
+      "kind": "figure"
+    },
+    {
+      "path": "tables/cleaned_concrete_demo.csv",
+      "kind": "cleaned_table"
+    },
+    {
+      "path": "report.md",
+      "kind": "report"
+    }
+  ],
+  "generated_at": "2026-12-16T10:18:48Z",
+  "contract_keeper": "verify_contract.py",
+  "summary": "Synthetic demo: 46 cleaned rows (1 exact duplicate removed, 3 missing water_kg values kept as missing, 1 IQR outlier flagged). strength_mpa differs across mix groups (one-way ANOVA p=0.0161; Holm p=0.0321). Pearson r(water_kg, strength_mpa)=0.176 is attenuated by the flagged outlier; see report.md for Spearman rho and cleaning log.",
+  "n_rows": 46,
+  "group_tests": [
+    {
+      "group_var": "mix",
+      "outcome": "water_kg",
+      "method": "One-way ANOVA",
+      "groups": "3 groups (A, B, C)",
+      "statistic": 0.1936,
+      "df": "2,40",
+      "p_value": 0.824735,
+      "mean_diff": null,
+      "p_value_holm": 0.824735,
+      "significant_holm_0.05": false
+    },
+    {
+      "group_var": "mix",
+      "outcome": "strength_mpa",
+      "method": "One-way ANOVA",
+      "groups": "3 groups (A, B, C)",
+      "statistic": 4.5555,
+      "df": "2,43",
+      "p_value": 0.016054,
+      "mean_diff": null,
+      "p_value_holm": 0.032108,
+      "significant_holm_0.05": true
+    }
+  ],
+  "correlations": [
+    {
+      "var1": "water_kg",
+      "var2": "strength_mpa",
+      "n": 43,
+      "pearson_r": 0.1764,
+      "pearson_p": 0.257932,
+      "spearman_rho": 0.7609,
+      "spearman_p": 0.0
+    }
+  ],
+  "figures": [
+    {
+      "figure": "fig1_group_means",
+      "png": "figures/fig1_group_means.png",
+      "svg": "figures/fig1_group_means.svg",
+      "chart": "bar",
+      "x": "mix",
+      "y": "strength_mpa",
+      "levels": [
+        "B",
+        "C",
+        "A"
+      ],
+      "values": [
+        32.538667,
+        41.08625,
+        25.444
+      ],
+      "sd": [
+        7.798245,
+        21.907815,
+        8.173627
+      ],
+      "source": {
+        "file": "cleaned_table",
+        "columns": [
+          "mix",
+          "strength_mpa"
+        ]
+      }
+    },
+    {
+      "figure": "fig2_scatter_ols",
+      "png": "figures/fig2_scatter_ols.png",
+      "svg": "figures/fig2_scatter_ols.svg",
+      "chart": "scatter",
+      "x": "water_kg",
+      "y": "strength_mpa",
+      "n_points": 43,
+      "pearson_r": 0.1764,
+      "r2": 0.031103,
+      "source": {
+        "file": "cleaned_table",
+        "columns": [
+          "water_kg",
+          "strength_mpa"
+        ]
+      }
+    },
+    {
+      "figure": "fig3_histogram",
+      "png": "figures/fig3_histogram.png",
+      "svg": "figures/fig3_histogram.svg",
+      "chart": "histogram",
+      "x": "water_kg",
+      "n": 43,
+      "source": {
+        "file": "cleaned_table",
+        "columns": [
+          "water_kg"
+        ]
+      }
+    }
+  ],
+  "report": "report.md"
+}

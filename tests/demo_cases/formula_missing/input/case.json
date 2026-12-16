@@ -1,0 +1,13 @@
+{
+  "case_id": "demo-formula-missing-001",
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "gaps": {
+        "type": "array"
+      }
+    }
+  }
+}

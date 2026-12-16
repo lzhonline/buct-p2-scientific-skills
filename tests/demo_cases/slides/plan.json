@@ -1,0 +1,97 @@
+{
+  "meta": {
+    "title": "Demo evidence-mapped talk",
+    "audience": "lab meeting",
+    "duration_min": 8,
+    "slide_count": 4
+  },
+  "slides": [
+    {
+      "type": "title",
+      "layout": "Title Slide",
+      "title": "Demo: evidence-mapped talk",
+      "subtitle": "Synthetic example (not a formal case)",
+      "claim": "演示主题",
+      "evidence": [],
+      "notes": "开场 30 秒：说明这是合成示例材料，不是正式案例。"
+    },
+    {
+      "type": "content",
+      "layout": "Title and Content",
+      "title": "Background: dose and response context",
+      "bullets": [
+        {
+          "text": "Response rises with dose (synthetic)",
+          "level": 0
+        },
+        {
+          "text": "Three groups, four replicates each",
+          "level": 1
+        }
+      ],
+      "claim": "背景：剂量-响应关系待检验",
+      "evidence": [
+        {
+          "source": "dose_response.csv",
+          "locator": "Table 1 (synthetic)"
+        }
+      ],
+      "notes": "只讲背景和问题；提醒听众后面结果页会给出三组均值与误差线。",
+      "figure": {
+        "path": "D:\\lenovo\\Documents\\玻尔工作\\files\\sessions\\prod\\ae9555b3-d313-4cb6-b82e-266075231dbd\\bohrium\\buct-p2\\tests\\demo_cases\\slides\\input\\fig_demo.png",
+        "caption": "Synthetic dose-response (example)"
+      }
+    },
+    {
+      "type": "content",
+      "layout": "Title and Content",
+      "title": "Result: higher dose shows higher mean response",
+      "bullets": [
+        {
+          "text": "Mean rises from 0 mg to 50 mg",
+          "level": 0
+        },
+        {
+          "text": "Error bars = SD across 4 replicates",
+          "level": 1
+        }
+      ],
+      "claim": "50 mg 组均值更高",
+      "evidence": [
+        {
+          "source": "dose_response.csv",
+          "locator": "Fig. 1 / results"
+        }
+      ],
+      "notes": "先指柱子再报趋势；说明这是合成数据，不能外推到真实药物。"
+    },
+    {
+      "type": "closing",
+      "layout": "Title and Content",
+      "title": "Limitations & next steps",
+      "bullets": [
+        {
+          "text": "Synthetic data only"
+        },
+        {
+          "text": "Next: real assay with n>=6"
+        }
+      ],
+      "claim": "边界：合成数据，仅验证流程",
+      "evidence": [
+        {
+          "source": "task.md",
+          "locator": "synthetic demo statement"
+        }
+      ],
+      "notes": "留 1 分钟提问；如果被问统计显著性，指向备答页。"
+    }
+  ],
+  "qa": [
+    {
+      "question": "Is the difference statistically significant?",
+      "answer": "Not assessed in this synthetic demo; only visual means and SD are shown.",
+      "evidence": "see slide 3"
+    }
+  ]
+}

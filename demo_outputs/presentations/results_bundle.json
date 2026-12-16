@@ -1,0 +1,30 @@
+{
+  "status": "partial",
+  "results": {
+    "deck": "deck.pptx",
+    "audit": {"ok": true, "visible_slides": 4, "backup_slides": 1, "pace_slides_per_min": 0.5,
+              "notes_duplicate_slides": 0, "slides_without_evidence": 0},
+    "visible_slides": 4,
+    "backup_slides": 1,
+    "previews": []
+  },
+  "sources": [
+    {"file": "start.pptx", "locator": "input/start.pptx (2 old slides adapted in place)"},
+    {"file": "template.pptx", "locator": "input/template.pptx (layouts Title Slide, Title and Content)"},
+    {"file": "dose_response.csv", "locator": "synthetic figure/data reference in plan"}
+  ],
+  "uncertainty": [
+    "本地环境未安装 LibreOffice/pdftoppm，render 返回 2：未生成 PDF/PNG 预览，需在具备 office-renderer 的评测环境复核渲染。",
+    "合成示例：内容为演示用，非任何正式论文结论。"
+  ],
+  "change_records": [
+    {"action": "inspect", "detail": "template layouts inspected; 2-slide start deck read"},
+    {"action": "adapt", "detail": "start deck slides 1-2 titles/bullets/notes replaced in place; appended 2 slides + 1 hidden Q&A backup slide"},
+    {"action": "audit", "detail": "0 errors, 0 warnings (Jaccard notes-vs-slide < 0.55; evidence locator on content slides)"},
+    {"action": "render", "detail": "LibreOffice not found; previews not produced (honest partial)"}
+  ],
+  "artifacts": ["deck.pptx", "audit.json"],
+  "overrides": {
+    "summary": "Synthetic demo: adapted a 2-slide starting deck into a 4-slide, 8-minute talk plus 1 hidden Q&A backup slide using template layouts; audit passed (no errors/warnings). Previews were not rendered because LibreOffice is not installed locally (status=partial)."
+  }
+}

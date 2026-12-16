@@ -1,0 +1,17 @@
+{
+  "case_id": "demo-fig-001",
+  "title": "Synthetic dose-response figure demo",
+  "output_contract": {
+    "fields": {
+      "summary": {
+        "type": "string"
+      },
+      "figures": {
+        "type": "array"
+      },
+      "validation": {
+        "type": "object"
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "demo_dose_bar",
+  "chart": "bar",
+  "title": "Demo: dose-response (mean ± SD)",
+  "x": {
+    "column": "dose",
+    "label": "Dose"
+  },
+  "y": [
+    {
+      "column": "response_au",
+      "label": "Response",
+      "unit": "a.u."
+    }
+  ],
+  "error": "sd",
+  "formats": "svg,png,pdf",
+  "style": {
+    "font_size": 10
+  }
+}

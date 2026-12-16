@@ -1,0 +1,28 @@
+# Python caches and local self-test artefacts
+__pycache__/
+*.py[cod]
+.selftest_tmp/
+_selftest_tmp/
+tests/selftest_tmp/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Local credentials and environment files
+.env
+.env.*
+credentials.env
+*.pem
+*.key
+
+# Archives and temporary office files
+*.zip
+~$*
+
+# Local scratch files and generated test reports
+tests/_*.py
+tests/last_test_report.json
