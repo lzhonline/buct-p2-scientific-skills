@@ -1,6 +1,6 @@
 ---
 name: unified-scientific-figure-series
-description: G01 系列科研图素材与风格统一。用 series_style.json 锁定同一 reference、素材到阶段映射、palette/font/stroke/icon 规则，指导 Agent 调用真实图像生成或编辑工具逐图重制并视觉核对，保留科学内容、布局方向与节点数，交付可编辑 SVG、案例要求 PNG、asset_to_stage.json 与真实校验记录；脚本只登记和验证，不冒充图像生成。
+description: G01 系列科研图素材与风格统一。用 series_style.json 锁定同一 reference、素材到阶段映射、palette/font/stroke/icon 规则，指导 Agent 调用真实图像生成或编辑工具逐图重制并视觉核对；对生成 SVG 实测 XML、方向、可编辑元素、文字保留、整幅栅格冒充及可选 id/文本/样式约束，交付可编辑 SVG、案例要求 PNG、asset_to_stage.json 与真实校验记录；脚本不冒充图像生成。
 ---
 
 # G01 系列科研图素材与风格统一
@@ -45,7 +45,7 @@ python /skills/weekly-skill/scripts/style_registry.py init --case /input/case.js
 2. 源为 SVG 时优先局部 DOM/矢量编辑：替换指定素材、palette、font、stroke、icon，不重排非目标节点；保留文本为文本，交付可编辑 SVG，不把整幅栅格图包进 SVG 冒充可编辑。
 3. 按案例要求真实导出 PNG；尺寸、方向与 SVG 一致。可用环境已有渲染器，记录工具、参数和来源；工具不可用时明确失败，不创建空文件充数。
 4. 生成 `/app/output/asset_to_stage.json`，记录每个对象的真实资产路径、stage、required、count 和使用图 id。路径应与注册表一致。
-5. **逐图视觉核对**：并排查看 source、共同 reference、编辑后 SVG 渲染和 PNG；逐项确认科学内容、节点数、连接/箭头、布局方向、对象数量、字体与颜色。记录通过项、遗留差异和修复轮次。脚本的 `node_count` 检查只验证声明，不会从像素证明节点数。
+5. **逐图视觉核对**：并排查看 source、共同 reference、编辑后 SVG 渲染和 PNG；逐项确认科学内容、节点数、连接/箭头、布局方向、对象数量、字体与颜色。记录通过项、遗留差异和修复轮次。生成 SVG 在注册表设置 `preserve_ids`、`preserve_text` 和 `enforce_svg_style:true`，由 `validate` 实测 XML/命名空间、方向、可编辑图形、逐条源文字保留、超画布或整幅位图冒充及指定 DOM/样式约束。保留 id 同时要求标签和几何/布局属性不变；样式检查包括全局字体、渐变 stop-color、paint server 引用和线宽。`node_count` 仍只验证声明，不能从像素证明节点数。
 
 ### 4. 静态校验与最终交付
 
@@ -94,4 +94,4 @@ python -B /skills/weekly-skill/scripts/style_registry.py --self-test
 python -B /skills/weekly-skill/scripts/verify_contract.py --self-test
 ```
 
-自检使用临时合成文本/SVG，仅验证注册表和路径边界，不代表正式图稿生成或视觉效果。
+自检使用临时合成有效/无效 SVG，验证注册表、路径边界和真实 XML/DOM 检查，不代表正式图稿生成或视觉效果。

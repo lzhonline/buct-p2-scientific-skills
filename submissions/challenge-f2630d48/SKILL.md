@@ -1,6 +1,6 @@
 ---
 name: scientific-figure-label-bilingual-audit
-description: G04 科研图文字修正与中英双语排版。仅从 case/task 给定替换表、中英对照和目标语言生成精确标签计划，指导 Agent 用真实图像编辑模型或 SVG DOM 做局部修改，保留非目标图形，通过换行/位置/留白容纳长标签；以真实输出逐标签观察记录严格审计数字、符号、上下标、单位、限定语、语言及换行/重叠/遮挡/非目标改变，不伪造 OCR。
+description: G04 科研图文字修正与中英双语排版。仅从 case/task 给定替换表、中英对照和目标语言生成精确标签计划，指导 Agent 用真实图像编辑模型或 SVG DOM 局部修改；逐标签严格审计数字、符号、上下标、单位、限定语、语言和布局，并实测位图目标蒙版外像素差分或 SVG 非目标规范化 DOM 差分，可检查标签框边界/重叠/字号，不伪造 OCR。
 ---
 
 # G04 文字修正与中英双语排版
@@ -41,6 +41,9 @@ Agent 必须打开真实编辑结果，逐标签填写 `/app/work/label_observed
 {
   "reviewed_output": "/app/output/figure-en.svg",
   "observation_method": "agent_visual_review",
+  "source_svg": "/app/work/source.svg",
+  "edited_svg": "/app/output/figure-en.svg",
+  "target_element_ids": ["title"],
   "labels": [{"id": "title", "text": "H₂O (control; n = 3, 25 °C)", "language": "en"}],
   "extra_labels": [],
   "unrequested_languages": [],
@@ -55,6 +58,8 @@ Agent 必须打开真实编辑结果，逐标签填写 `/app/work/label_observed
 
 四个布局字段都必须显式记录。`issues` 非空、`pass: false`、多余/缺失标签、额外语言、非目标改变都会失败。可接受的主动换行写入 `details`，但仍需确认无重叠、遮挡和非目标变化。
 
+真实产物证据不可省略：位图填 `source_image/edited_image/target_regions`，工具用 Pillow 计算目标矩形外 RGBA 像素差分；容差仅允许 0–64，全画布蒙版失败。SVG 填 `source_svg/edited_svg/target_element_ids`，工具剔除指定 text/tspan、保留其非目标尾文本后比较规范化 DOM。位图区域越界、尺寸改变、SVG 目标 id 不唯一、非目标 path/属性/尾文本变化均失败。可选非空 `label_boxes` 进一步检查边界、互相重叠和最小字号，支持非零 viewBox 原点。自动差分与 Agent 视觉核对互相补充，均不能单独证明科学内容正确。
+
 ### 4. 严格审计并交付
 
 ```bash
@@ -63,7 +68,7 @@ python /skills/weekly-skill/scripts/labelcheck.py verify \
   --out /app/output/label_audit.json
 ```
 
-`verify` 用 Python 字符串精确相等比较，不做大小写、空白、数字、Unicode 兼容或标点归一化；检查缺失、多余、重复 id、未请求语言和四项布局/非目标字段，输出顶层 `pass`。通过退出 0，失败仍写审计并退出 1。审计通过不是 OCR 或科学正确性证明。
+`verify` 用 Python 字符串精确相等比较，不做大小写、空白、数字、Unicode 兼容或标点归一化；检查缺失、多余、重复 id、未请求语言、四项布局字段和真实位图/SVG 非目标差分，输出顶层 `pass` 与 `artifact_checks`。通过退出 0，失败仍写审计并退出 1。审计通过不是 OCR、完整视觉质量或科学正确性证明。
 
 将计划和观察记录复制到 `/app/output`，在 `/app/work/results_bundle.json` 填：
 
@@ -100,4 +105,4 @@ python -B /skills/weekly-skill/scripts/labelcheck.py --self-test
 python -B /skills/weekly-skill/scripts/verify_contract.py --self-test
 ```
 
-自检只用合成替换表和人工观察对象，不执行 OCR、翻译或图像编辑。
+自检只用合成替换表、有效 SVG 源/输出和人工观察对象，不执行 OCR、翻译或图像编辑。

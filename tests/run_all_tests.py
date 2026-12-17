@@ -49,6 +49,7 @@ def main():
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     slides_python = choose_slides_python(args.slides_python)
+    os.environ["BUCT_SLIDES_PYTHON"] = slides_python
     tmp_root = os.path.join(ROOT, "tests", "selftest_tmp")
     os.makedirs(tmp_root, exist_ok=True)
     results = []
@@ -60,6 +61,7 @@ def main():
         ("audit:buct-data", sys.executable, "tests/audit_buct_data.py"),
         ("audit:buct-figures", sys.executable, "tests/audit_buct_figures.py"),
         ("audit:buct-ppt", sys.executable, "tests/audit_buct_ppt.py"),
+        ("audit:export-render", sys.executable, "tests/audit_export_render.py"),
         ("selftest:agent-data", sys.executable, "submissions/agent-6aefb2fd/scripts/analyze.py"),
         ("selftest:cleaning", sys.executable, "submissions/challenge-a0e888fa/scripts/clean_data.py"),
         ("selftest:statistics", sys.executable, "submissions/challenge-c0e1e220/scripts/statcheck.py"),
@@ -71,6 +73,7 @@ def main():
         ("selftest:contract", sys.executable, "submissions/agent-6aefb2fd/scripts/verify_contract.py"),
         ("check:packages", sys.executable, "tests/validate_submissions.py"),
         ("check:doc-flags", sys.executable, "tests/check_doc_flags.py"),
+        ("check:harness", sys.executable, "tests/harness_smoke.py"),
     ]
     try:
         for label, py, script in jobs:

@@ -14,7 +14,7 @@ challenge-f2630d48/
     └── finalize_result.py
 ```
 
-`labelcheck.py` 仅需 Python ≥3.9 标准库。实际图像编辑模型、SVG DOM 工具和渲染器由环境提供；包内没有模型密钥、OCR 引擎、预制正式图稿或翻译答案。
+`labelcheck.py` 的 SVG 路径仅需 Python ≥3.9 标准库；位图蒙版外差分需要 Pillow。实际图像编辑模型、SVG DOM 工具和渲染器由环境提供；包内没有模型密钥、OCR 引擎、预制正式图稿或翻译答案。
 
 ## CLI
 
@@ -36,9 +36,11 @@ python scripts/labelcheck.py --self-test
 
 - `reviewed_output` 和 `observation_method: agent_visual_review`；
 - `extra_labels: []`、`unrequested_languages: []`；
-- `layout.line_breaks`、`layout.overlap`、`layout.occlusion`、`layout.non_target_changes`，每项 `checked: true` 且 `issues: []` 才表示无未决问题。
+- `layout.line_breaks`、`layout.overlap`、`layout.occlusion`、`layout.non_target_changes`，每项 `checked: true` 且 `issues: []` 才表示无未决问题；
+- **真实产物证据二选一**：位图提供 `source_image`、`edited_image`、`target_regions`（像素矩形，可选 `tolerance`）；SVG 提供 `source_svg`、`edited_svg`、`target_element_ids`（目标 text/tspan 的唯一 id）。两组不能混用，缺少真实文件或只写观察声明均失败；
+- 可选 `label_boxes=[{id,x,y,width,height,font_size}]` 实测画面边界、标签重叠与最小字号，`min_font_size` 默认 6，可按任务显式调整。
 
-观察文件必须由 Agent 对真实输出填写。工具不会也无法把一份 JSON 自动变成真实视觉证据；不会声称执行了 OCR。
+位图检查逐像素比较 RGBA，目标蒙版外任何超过容差的变化都会失败；`tolerance` 限 0–64，目标区域不得覆盖整张位图。SVG 删除目标文本节点时保留其非目标尾文本，再比较规范化 DOM，非目标属性、图形或尾文本变化都会失败；viewBox 非零原点会纳入标签框边界判断。观察文件仍须由 Agent 对真实输出填写。工具不会把 JSON 自动变成真实视觉证据，也不声称执行 OCR。
 
 ## 编辑与排版原则
 

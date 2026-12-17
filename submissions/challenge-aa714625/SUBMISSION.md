@@ -6,8 +6,8 @@
 
 ## 好作品
 
-`export_artwork.py` 提供精确三位置参数接口，importlib 加载真实脚本，设置 rcParams 并调用 `fig.savefig`。它限制安全文件名，支持 TIFF/PDF/EPS 与尺寸、DPI、色彩、压缩、字体、透明、线宽、最大字节配置及合理别名。TIFF 由 Pillow 最终编码并实测 format/mode/pixels/dpi/compression/物理尺寸；PDF 检查头、EOF、MediaBox 与字体标记；EPS 检查头、BoundingBox、EOF、尺寸并拒绝透明。每项含 required/measured/pass，顶层 all_pass；失败仍写 preflight 并非零退出。视觉、LibreOffice 和 Acrobat 检查明确标为未执行。
+`export_artwork.py` 提供精确三位置参数接口，importlib 加载真实脚本并 `fig.savefig`。TIFF 由 Pillow 编码和实测；PDF/EPS 检查结构、物理尺寸、实际字体声明与矢量色彩空间，色彩不符时仅接受 Ghostscript 转换后复测合格的文件。可用 pdftoppm/Ghostscript 真实渲染并检查可读、非空白和边缘，用 fontTools 对 Figure 实际文字核对请求字体 cmap。工具缺失进入未执行项，强制要求时失败。每项含 required/measured/pass，失败仍写 preflight 并非零退出；视觉、LibreOffice 和 Acrobat 检查不伪造。
 
 ## 好效果
 
-本地 `python -B export_artwork.py --self-test` 已用动态合成 `make_figure()` 真实通过 TIFF、PDF、EPS 三条路径，验证尺寸/格式，并检出 `transparent=true` 的 EPS 失败配置且写出 preflight。独立 `python -B tests/audit_buct_figures.py` 共 7 项测试通过；本包还覆盖 tif/grayscale/deflate 和 mm 等别名、PDF 字体标记与请求字体身份、不存在字体拒绝、精确 CLI、路径逃逸、最大字节失败及非 Figure 返回。未调用 LibreOffice 或 Acrobat，未做正式图稿视觉/期刊验收，未预填平台对照分数。
+本地 `python -B export_artwork.py --self-test` 已用动态合成 `make_figure()` 真实通过 TIFF、PDF、EPS，并验证失败配置仍写 preflight。`python -B tests/audit_buct_figures.py` 现共 14 项测试；另增 `python -B tests/audit_export_render.py` 7 项，覆盖 pdftoppm 真实首页渲染、空白图拒绝、PDF RGB 实测、字体流/文本字符串颜色误报排除、无转换器时 CMYK 失败、缺渲染器且 `require_render` 失败、普通 `ax.text()` 缺中文字形及旧 CLI 回归。本机这 7 项均实际执行、无 skip。仍未调用 LibreOffice 或 Acrobat，未做正式图稿视觉/期刊验收，未预填平台对照分数。

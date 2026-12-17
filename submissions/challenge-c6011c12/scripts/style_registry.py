@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
+import math
 import ntpath
 import os
 import re
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 HEX_RE = re.compile(r"^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
 
@@ -113,11 +116,15 @@ def output_entries(figure):
         if isinstance(value, str):
             entries.append({"path": value, "generated": bool(generated), "role": role})
         elif isinstance(value, dict):
-            entries.append({
+            entry = {
                 "path": value.get("path", value.get("file", "")),
                 "generated": bool(value.get("generated", generated)),
                 "role": value.get("role", role),
-            })
+            }
+            for key in ("allow_raster", "extra_colors", "enforce_svg_style", "preserve_ids", "preserve_text"):
+                if key in value:
+                    entry[key] = value[key]
+            entries.append(entry)
         else:
             entries.append({"path": "", "generated": bool(generated), "role": role})
 
@@ -145,10 +152,541 @@ def iter_palette_values(value):
         yield value
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def local_tag(element):
+    tag = element.tag
+    if not isinstance(tag, str):
+        return ""
+    if tag.startswith("{"):
+        namespace, name = tag[1:].split("}", 1)
+        return name if namespace in ("", "http://www.w3.org/2000/svg") else ""
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_svg_file(path):
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError, UnicodeError) as exc:
+        raise ValueError("invalid SVG XML: %s" % exc)
+    if local_tag(root) != "svg":
+        raise ValueError("invalid SVG: XML root must be <svg>")
+    namespace = root.tag[1:].split("}", 1)[0] if isinstance(root.tag, str) and root.tag.startswith("{") else ""
+    if namespace not in ("", "http://www.w3.org/2000/svg"):
+        raise ValueError("invalid SVG namespace: %s" % namespace)
+    return root
+
+
+def number_with_unit(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-z%]*)\s*", value)
+    if not match:
+        return None
+    number = float(match.group(1))
+    return (number, match.group(2).lower()) if math.isfinite(number) else None
+
+
+def orientation_matches(width, height, orientation):
+    if orientation == "square":
+        return math.isclose(width, height, rel_tol=1e-9, abs_tol=1e-9)
+    if orientation == "landscape":
+        return width > height
+    if orientation == "portrait":
+        return height > width
+    return False
+
+
+def svg_dimensions(root, orientation):
+    """Measure viewBox and explicit width/height independently."""
+    measured = {"orientation": orientation, "viewBox": None, "width_height": None}
+    failures = []
+    view_box = root.get("viewBox")
+    view_dimensions = None
+    if view_box is not None:
+        try:
+            values = [float(item) for item in re.split(r"[\s,]+", view_box.strip()) if item]
+            if len(values) != 4 or not all(math.isfinite(item) for item in values) or values[2] <= 0 or values[3] <= 0:
+                raise ValueError("viewBox needs four finite values and positive width/height")
+            view_dimensions = (values[2], values[3])
+            measured["viewBox"] = {"x": values[0], "y": values[1], "width": values[2], "height": values[3]}
+            if not orientation_matches(values[2], values[3], orientation):
+                failures.append("viewBox direction does not match %s" % orientation)
+        except ValueError as exc:
+            failures.append(str(exc))
+    width = number_with_unit(root.get("width"))
+    height = number_with_unit(root.get("height"))
+    explicit_dimensions = None
+    if root.get("width") is not None or root.get("height") is not None:
+        responsive_viewbox = (view_dimensions is not None and width and height and
+                              width[0] > 0 and height[0] > 0 and width[1] == height[1] == "%")
+        if responsive_viewbox:
+            measured["width_height"] = {"width": root.get("width"), "height": root.get("height"),
+                                        "responsive": True}
+        elif (not width or not height or width[0] <= 0 or height[0] <= 0 or
+                width[1] == "%" or height[1] == "%"):
+            failures.append("explicit width/height must be positive lengths; percentages require a valid viewBox")
+        else:
+            explicit_dimensions = (width[0], height[0])
+            measured["width_height"] = {"width": root.get("width"), "height": root.get("height")}
+            if not orientation_matches(width[0], height[0], orientation):
+                failures.append("width/height direction does not match %s" % orientation)
+    if view_dimensions is None and explicit_dimensions is None:
+        failures.append("a valid viewBox or numeric width/height pair is required")
+    return not failures, measured, failures, view_dimensions or explicit_dimensions
+
+
+def svg_texts(root):
+    return ["".join(element.itertext()) for element in root.iter() if local_tag(element) == "text"]
+
+
+def inline_style(element):
+    declarations = {}
+    for item in element.get("style", "").split(";"):
+        if ":" in item:
+            name, value = item.split(":", 1)
+            declarations[name.strip().lower()] = value.strip()
+    return declarations
+
+
+def svg_element_hidden(element, parents):
+    current = element
+    while current is not None:
+        style = inline_style(current)
+        display = current.get("display", style.get("display", "")).strip().lower()
+        visibility = current.get("visibility", style.get("visibility", "")).strip().lower()
+        opacity = current.get("opacity", style.get("opacity"))
+        font_size = current.get("font-size", style.get("font-size"))
+        if display == "none" or visibility in ("hidden", "collapse"):
+            return True
+        if opacity is not None:
+            try:
+                if float(opacity) <= 0:
+                    return True
+            except ValueError:
+                pass
+        if font_size is not None:
+            parsed = number_with_unit(font_size)
+            if parsed and parsed[0] <= 0:
+                return True
+        current = parents.get(current)
+    return False
+
+
+def visible_svg_text_elements(root):
+    parents = {child: parent for parent in root.iter() for child in parent}
+    return [element for element in root.iter()
+            if local_tag(element) == "text" and "".join(element.itertext()).strip()
+            and not svg_element_hidden(element, parents)]
+
+
+def visible_svg_texts(root):
+    return ["".join(element.itertext()) for element in visible_svg_text_elements(root)]
+
+
+def normalize_color(value):
+    if not isinstance(value, str):
+        return None
+    token = value.strip().lower()
+    if token in ("none", "transparent"):
+        return "transparent"
+    if token in ("black", "white"):
+        return "#000000" if token == "black" else "#ffffff"
+    if re.fullmatch(r"#[0-9a-f]{3,4}", token):
+        return "#" + "".join(character * 2 for character in token[1:])
+    if re.fullmatch(r"#[0-9a-f]{6}(?:[0-9a-f]{2})?", token):
+        return token
+    match = re.fullmatch(r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([01](?:\.\d+)?))?\s*\)", token)
+    if match:
+        channels = [int(match.group(index)) for index in (1, 2, 3)]
+        if any(channel > 255 for channel in channels):
+            return None
+        alpha = match.group(4)
+        suffix = "" if alpha is None else "%02x" % round(float(alpha) * 255)
+        return "#" + "".join("%02x" % channel for channel in channels) + suffix
+    return None
+
+
+def declared_colors(value):
+    colors = set()
+    for item in iter_palette_values(value):
+        normalized = normalize_color(item)
+        if normalized:
+            colors.add(normalized)
+    return colors
+
+
+def svg_style_values(root):
+    values = {"font-family": [], "fill": [], "stroke": [], "stroke-width": [], "stop-color": []}
+
+    def add(name, value):
+        if value is not None and value.strip():
+            values[name].append(value.strip())
+
+    for element in root.iter():
+        for name in values:
+            add(name, element.get(name))
+        inline = element.get("style", "")
+        for declaration in inline.split(";"):
+            if ":" not in declaration:
+                continue
+            name, value = declaration.split(":", 1)
+            name = name.strip().lower()
+            if name in values:
+                add(name, value)
+        if local_tag(element) == "style":
+            css = "".join(element.itertext())
+            for name in values:
+                for match in re.finditer(r"(?:^|[;{])\s*" + re.escape(name) + r"\s*:\s*([^;}]+)", css, re.I):
+                    add(name, match.group(1))
+    return values
+
+
+def svg_stroke_width_points(value):
+    parsed = number_with_unit(value)
+    if not parsed or parsed[0] <= 0:
+        return None
+    number, unit = parsed
+    factors = {"": 1.0, "pt": 1.0, "px": 72.0 / 96.0, "in": 72.0,
+               "mm": 72.0 / 25.4, "cm": 72.0 / 2.54, "pc": 12.0}
+    return number * factors[unit] if unit in factors else None
+
+
+def svg_style_checks(root, global_style, figure, output):
+    values = svg_style_values(root)
+    font_rule = global_style.get("font")
+    global_font = font_rule if isinstance(font_rule, str) else font_rule.get("family", "") if isinstance(font_rule, dict) else ""
+    global_fonts = {item.strip().strip("'\"").lower() for item in global_font.split(",") if item.strip()}
+    generic_fonts = {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"}
+    actual_fonts = []
+    for declaration in values["font-family"]:
+        actual_fonts.extend(item.strip().strip("'\"").lower() for item in declaration.split(",") if item.strip())
+    bad_fonts = sorted(item for item in set(actual_fonts) if item not in global_fonts | generic_fonts)
+    has_text = any(text.strip() for text in visible_svg_texts(root))
+    font_pass = (not bad_fonts and bool(global_fonts) and
+                 (bool(set(actual_fonts).intersection(global_fonts)) or not has_text))
+    parents = {child: parent for parent in root.iter() for child in parent}
+    invalid_visible_text = []
+    for element in visible_svg_text_elements(root):
+        current = element
+        declaration = None
+        while current is not None and declaration is None:
+            declaration = current.get("font-family", inline_style(current).get("font-family"))
+            current = parents.get(current)
+        if declaration is not None:
+            families = {item.strip().strip("'\"").lower() for item in declaration.split(",") if item.strip()}
+            if not families.intersection(global_fonts):
+                invalid_visible_text.append({"id": element.get("id"), "font-family": declaration})
+    font_pass = font_pass and not invalid_visible_text
+    font_note = None if font_pass else "Every visible text with a direct/inherited font declaration must include the global family; generic or unrelated empty text cannot satisfy this check."
+
+    extras = declared_colors(global_style.get("extra_colors", []))
+    extras |= declared_colors(figure.get("extra_colors", []))
+    extras |= declared_colors(output.get("extra_colors", []))
+    ordinary = {"transparent", "#000000", "#ffffff", "#00000000", "#ffffff00"}
+    palette = declared_colors(global_style.get("palette", [])) | extras | ordinary
+    palette |= declared_colors(global_style.get("icon", {}).get("color")) if isinstance(global_style.get("icon"), dict) else set()
+    stroke_rule = global_style.get("stroke", {})
+    stroke_color = stroke_rule.get("color") if isinstance(stroke_rule, dict) else stroke_rule if isinstance(stroke_rule, str) else None
+    stroke_palette = declared_colors(stroke_color) | extras | ordinary
+
+    bad_fills = sorted({item for item in values["fill"] if not item.strip().lower().startswith("url(#") and normalize_color(item) not in palette})
+    bad_strokes = sorted({item for item in values["stroke"] if not item.strip().lower().startswith("url(#") and normalize_color(item) not in stroke_palette})
+    paint_servers = {element.get("id"): local_tag(element) for element in root.iter()
+                     if element.get("id") and local_tag(element) in ("linearGradient", "radialGradient", "pattern")}
+    paint_references = []
+    bad_paint_references = []
+    for item in values["fill"] + values["stroke"]:
+        match = re.fullmatch(r"url\(\s*#([^\)\s]+)\s*\)", item.strip(), re.I)
+        if match:
+            target = match.group(1)
+            paint_references.append(target)
+            if target not in paint_servers:
+                bad_paint_references.append(item)
+        elif item.strip().lower().startswith("url("):
+            bad_paint_references.append(item)
+    bad_stop_colors = sorted({item for item in values["stop-color"]
+                              if normalize_color(item) not in palette | stroke_palette})
+    global_width = None
+    if isinstance(stroke_rule, dict):
+        raw_width = stroke_rule.get("width_pt", stroke_rule.get("width"))
+        if isinstance(raw_width, (int, float)) and not isinstance(raw_width, bool) and math.isfinite(raw_width) and raw_width > 0:
+            global_width = float(raw_width)
+    actual_widths = [(item, svg_stroke_width_points(item)) for item in values["stroke-width"]]
+    invalid_widths = [item for item, points in actual_widths if points is None]
+    mismatched_widths = [item for item, points in actual_widths
+                         if points is not None and global_width is not None and not math.isclose(points, global_width, rel_tol=1e-6, abs_tol=1e-6)]
+    has_visible_stroke = any(normalize_color(item) not in (None, "transparent") or item.strip().lower().startswith("url(#")
+                             for item in values["stroke"])
+    stroke_width_pass = (global_width is None or not has_visible_stroke or
+                         bool(actual_widths) and not invalid_widths and not mismatched_widths)
+    checks = [
+        {"name": "svg_font_family", "required": True, "measured": {"declared": sorted(global_fonts), "used": sorted(set(actual_fonts)), "invalid": bad_fonts,
+             "invalid_visible_text": invalid_visible_text},
+         "pass": font_pass, **({"note": font_note} if font_note else {})},
+        {"name": "svg_fill_palette", "required": True, "measured": {"used": values["fill"], "invalid": bad_fills,
+             "allowed_extra_colors": sorted(extras)}, "pass": not bad_fills},
+        {"name": "svg_stroke", "required": True, "measured": {"used": values["stroke"], "invalid": bad_strokes,
+             "global_stroke": stroke_color, "allowed_extra_colors": sorted(extras)}, "pass": not bad_strokes},
+        {"name": "svg_paint_servers", "required": True,
+         "measured": {"references": paint_references, "invalid_references": sorted(set(bad_paint_references)),
+                      "stop_colors": values["stop-color"], "invalid_stop_colors": bad_stop_colors},
+         "pass": not bad_paint_references and not bad_stop_colors},
+        {"name": "svg_stroke_width", "required": True,
+         "measured": {"required_pt": global_width, "used": values["stroke-width"],
+                      "invalid": invalid_widths, "mismatched": mismatched_widths},
+         "pass": stroke_width_pass,
+         "note": "Unitless SVG widths are interpreted in the registry's declared point units; physical units are converted."},
+    ]
+    return checks
+
+
+def affine_multiply(left, right):
+    a, b, c, d, e, f = left
+    g, h, i, j, k, l = right
+    return (a * g + c * h, b * g + d * h,
+            a * i + c * j, b * i + d * j,
+            a * k + c * l + e, b * k + d * l + f)
+
+
+def transformed_bounds(bounds, transform):
+    """Apply common SVG/CSS affine transforms to an image's four corners."""
+    if not transform or not transform.strip():
+        return bounds
+    matches = list(re.finditer(r"([A-Za-z]+)\s*\(([^)]*)\)", transform))
+    if not matches:
+        return None
+    residue = re.sub(r"([A-Za-z]+)\s*\(([^)]*)\)", "", transform)
+    if re.sub(r"[\s,]+", "", residue):
+        return None
+    matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    for match in matches:
+        name = match.group(1).lower()
+        numbers = [float(item) for item in re.findall(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", match.group(2))]
+        local = None
+        if name == "matrix" and len(numbers) == 6:
+            local = tuple(numbers)
+        elif name == "translate" and len(numbers) in (1, 2):
+            local = (1, 0, 0, 1, numbers[0], numbers[1] if len(numbers) == 2 else 0)
+        elif name == "scale" and len(numbers) in (1, 2):
+            local = (numbers[0], 0, 0, numbers[1] if len(numbers) == 2 else numbers[0], 0, 0)
+        elif name == "rotate" and len(numbers) in (1, 3):
+            angle = math.radians(numbers[0])
+            cosine, sine = math.cos(angle), math.sin(angle)
+            rotation = (cosine, sine, -sine, cosine, 0, 0)
+            if len(numbers) == 3:
+                local = affine_multiply(affine_multiply((1, 0, 0, 1, numbers[1], numbers[2]), rotation),
+                                        (1, 0, 0, 1, -numbers[1], -numbers[2]))
+            else:
+                local = rotation
+        elif name == "skewx" and len(numbers) == 1:
+            local = (1, 0, math.tan(math.radians(numbers[0])), 1, 0, 0)
+        elif name == "skewy" and len(numbers) == 1:
+            local = (1, math.tan(math.radians(numbers[0])), 0, 1, 0, 0)
+        if local is None:
+            return None
+        matrix = affine_multiply(matrix, local)
+    x0, y0, x1, y1 = bounds
+    points = [(matrix[0] * x + matrix[2] * y + matrix[4],
+               matrix[1] * x + matrix[3] * y + matrix[5])
+              for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+    return (min(point[0] for point in points), min(point[1] for point in points),
+            max(point[0] for point in points), max(point[1] for point in points))
+
+
+def image_covers_canvas(element, dimensions):
+    if not dimensions:
+        return False
+    view = dimensions.get("viewBox") if isinstance(dimensions, dict) else None
+    if view:
+        canvas = (view["x"], view["y"], view["width"], view["height"])
+    elif dimensions and dimensions.get("width_height"):
+        # Only unitless/px values are directly comparable to image user units.
+        width = number_with_unit(dimensions["width_height"]["width"])
+        height = number_with_unit(dimensions["width_height"]["height"])
+        if not width or not height or width[1] not in ("", "px") or height[1] not in ("", "px"):
+            return False
+        canvas = (0.0, 0.0, width[0], height[0])
+    else:
+        return False
+
+    def coordinate(name, default, reference):
+        raw = element.get(name)
+        if raw is None:
+            return default
+        parsed = number_with_unit(raw)
+        if not parsed or parsed[1] not in ("", "px", "%"):
+            return None
+        return parsed[0] * reference / 100.0 if parsed[1] == "%" else parsed[0]
+
+    x = coordinate("x", canvas[0], canvas[2])
+    y = coordinate("y", canvas[1], canvas[3])
+    width = coordinate("width", canvas[2], canvas[2])
+    height = coordinate("height", canvas[3], canvas[3])
+    if None in (x, y, width, height) or width <= 0 or height <= 0:
+        return False
+    transform = element.get("transform", inline_style(element).get("transform"))
+    bounds = transformed_bounds((x, y, x + width, y + height), transform)
+    if bounds is None:
+        return False
+    x0, y0, x1, y1 = bounds
+    tolerance = max(canvas[2], canvas[3]) * 1e-6
+    # Oversized and transformed images cover the canvas too; exact equality is not required.
+    return (x0 <= canvas[0] + tolerance and y0 <= canvas[1] + tolerance and
+            x1 >= canvas[0] + canvas[2] - tolerance and
+            y1 >= canvas[1] + canvas[3] - tolerance)
+
+
+def audit_generated_svg(source_path, output_path, figure, output, orientation, global_style):
+    checks = []
+    output_hash = sha256_file(output_path)
+
+    def add(name, passed, measured, note=None):
+        checks.append({"name": name, "required": True, "measured": measured,
+                       "pass": bool(passed), **({"note": note} if note else {})})
+
+    try:
+        root = parse_svg_file(output_path)
+        add("valid_svg_xml", True, {"root": local_tag(root)})
+    except ValueError as exc:
+        add("valid_svg_xml", False, {"error": str(exc)})
+        return {"path": output_path, "sha256": output_hash, "checks": checks, "all_pass": False}
+
+    dimension_pass, dimensions, dimension_errors, canvas = svg_dimensions(root, orientation)
+    add("svg_orientation", dimension_pass, dimensions, "; ".join(dimension_errors) if dimension_errors else None)
+    graphics = [element for element in root.iter() if local_tag(element) in {
+        "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "use", "mesh", "meshgradient"
+    }]
+    raster_images = []
+    full_rasters = []
+    for element in root.iter():
+        if local_tag(element) != "image":
+            continue
+        href = element.get("href", element.get("{http://www.w3.org/1999/xlink}href", "")).strip()
+        is_raster = bool(re.match(r"^data:image/(?:png|jpe?g|gif|webp|bmp);base64,", href, re.I) or
+                         re.search(r"\.(?:png|jpe?g|gif|webp|bmp)(?:[?#].*)?$", href, re.I))
+        if is_raster:
+            raster_images.append(href.split(",", 1)[0] if href.lower().startswith("data:") else href)
+            if image_covers_canvas(element, dimensions) or not graphics:
+                full_rasters.append(raster_images[-1])
+    allow_raster = figure.get("allow_raster") is True or output.get("allow_raster") is True
+    add("editable_graphics", bool(graphics) or (allow_raster and bool(raster_images)),
+        {"editable_element_count": len(graphics), "base64_raster_image_count": len(raster_images), "allow_raster": allow_raster})
+    add("no_full_canvas_base64_raster", allow_raster or not full_rasters,
+        {"full_canvas_base64_raster_count": len(full_rasters), "allow_raster": allow_raster})
+
+    source_root = None
+    source_error = None
+    if isinstance(figure.get("source"), str) and figure["source"].lower().endswith(".svg"):
+        try:
+            source_root = parse_svg_file(source_path)
+        except ValueError as exc:
+            source_error = str(exc)
+    if source_error:
+        add("source_svg_xml", False, {"error": source_error})
+    source_texts = svg_texts(source_root) if source_root is not None else []
+    output_texts = svg_texts(root)
+    if source_root is not None:
+        source_visible = visible_svg_texts(source_root)
+        output_visible = visible_svg_texts(root)
+        remaining_texts = list(output_visible)
+        missing_editable = []
+        for text in source_visible:
+            if text in remaining_texts:
+                remaining_texts.remove(text)
+            else:
+                missing_editable.append(text)
+        add("text_remains_editable", not missing_editable,
+            {"source_text_element_count": len(source_texts), "output_text_element_count": len(output_texts),
+             "source_visible_text_count": len(source_visible), "output_visible_text_count": len(output_visible),
+             "missing_or_converted_source_text": missing_editable},
+            "Every non-empty source text element must remain an exact editable output text element.")
+
+    preserve_ids = figure.get("preserve_ids", output.get("preserve_ids"))
+    if preserve_ids not in (None, False):
+        if preserve_ids is True:
+            wanted_ids = [element.get("id") for element in source_root.iter() if element.get("id")] if source_root is not None else []
+        elif isinstance(preserve_ids, str):
+            wanted_ids = [preserve_ids]
+        elif isinstance(preserve_ids, list) and all(isinstance(item, str) and item for item in preserve_ids):
+            wanted_ids = preserve_ids
+        else:
+            wanted_ids = []
+            add("preserve_ids_schema", False, {"expected": "true, an id string, or an array of non-empty id strings"})
+        source_nodes = {}
+        output_nodes = {}
+        source_elements = {}
+        output_elements = {}
+        if source_root is not None:
+            for element in source_root.iter():
+                if element.get("id"):
+                    source_nodes.setdefault(element.get("id"), []).append(local_tag(element))
+                    source_elements.setdefault(element.get("id"), []).append(element)
+        for element in root.iter():
+            if element.get("id"):
+                output_nodes.setdefault(element.get("id"), []).append(local_tag(element))
+                output_elements.setdefault(element.get("id"), []).append(element)
+        details = [{"id": item, "source_tags": source_nodes.get(item, []), "output_tags": output_nodes.get(item, [])}
+                   for item in wanted_ids]
+        preserved = bool(source_root is not None) and all(
+            len(source_nodes.get(item, [])) == 1 and output_nodes.get(item) == source_nodes.get(item) for item in wanted_ids)
+        geometry_attributes = {"d", "x", "y", "x1", "x2", "y1", "y2", "cx", "cy", "r", "rx", "ry",
+                               "points", "width", "height", "viewBox", "transform", "transform-origin",
+                               "style:transform", "style:transform-origin"}
+        geometry_differences = []
+        for item in wanted_ids:
+            sources = source_elements.get(item, [])
+            outputs = output_elements.get(item, [])
+            if len(sources) != 1 or len(outputs) != 1:
+                continue
+            for attribute in sorted(geometry_attributes):
+                if attribute.startswith("style:"):
+                    style_name = attribute.split(":", 1)[1]
+                    before = inline_style(sources[0]).get(style_name)
+                    after = inline_style(outputs[0]).get(style_name)
+                else:
+                    before = sources[0].get(attribute)
+                    after = outputs[0].get(attribute)
+                if before != after:
+                    geometry_differences.append({"id": item, "attribute": attribute, "source": before, "output": after})
+        add("preserve_ids", preserved and not geometry_differences and not (preserve_ids is True and not wanted_ids),
+            {"ids": details, "geometry_differences": geometry_differences},
+            "Preserved ids keep their element tag and geometry/layout attributes; style attributes may change.")
+
+    preserve_text = figure.get("preserve_text", output.get("preserve_text"))
+    if preserve_text not in (None, False):
+        if preserve_text is True:
+            wanted_texts = source_texts
+        elif isinstance(preserve_text, str):
+            wanted_texts = [preserve_text]
+        elif isinstance(preserve_text, list) and all(isinstance(item, str) for item in preserve_text):
+            wanted_texts = preserve_text
+        else:
+            wanted_texts = []
+            add("preserve_text_schema", False, {"expected": "true, a string, or an array of exact strings"})
+        missing = [text for text in wanted_texts if text not in output_texts]
+        add("preserve_text", source_root is not None and not missing and not (preserve_text is True and not wanted_texts),
+            {"required_text": wanted_texts, "missing": missing, "output_text": output_texts})
+
+    if figure.get("enforce_svg_style") is True or output.get("enforce_svg_style") is True:
+        checks.extend(svg_style_checks(root, global_style, figure, output))
+    return {"path": output_path, "sha256": output_hash, "checks": checks, "all_pass": all(item["pass"] for item in checks)}
+
+
 def validate_registry(config_path, work):
     errors = []
     warnings = []
     checks = []
+    asset_sha256 = {}
 
     def check(name, passed, measured=None, note=None):
         checks.append({"name": name, "required": True, "measured": measured,
@@ -201,7 +739,9 @@ def validate_registry(config_path, work):
                 errors.append("global.%s.color must be HEX" % section)
 
     if config.get("reference"):
-        require_file(work, config["reference"], "reference", errors)
+        reference_path = require_file(work, config["reference"], "reference", errors)
+        if reference_path and os.path.isfile(reference_path):
+            asset_sha256[config["reference"]] = sha256_file(reference_path)
     figures = config.get("figures")
     if not isinstance(figures, list) or not figures:
         errors.append("figures must be a non-empty array")
@@ -221,7 +761,9 @@ def validate_registry(config_path, work):
             errors.append("duplicate figure id: %s" % fid)
         figure_ids.add(fid)
         prefix = "figure %s" % fid
-        require_file(work, figure.get("source"), prefix + ".source", errors)
+        source_path = require_file(work, figure.get("source"), prefix + ".source", errors)
+        if source_path and os.path.isfile(source_path) and isinstance(figure.get("source"), str):
+            asset_sha256[figure["source"]] = sha256_file(source_path)
         orientation = figure.get("orientation")
         if orientation not in ("landscape", "portrait", "square"):
             errors.append(prefix + ".orientation must be landscape, portrait, or square")
@@ -261,7 +803,9 @@ def validate_registry(config_path, work):
                 errors.append("%s %s: exactly one of asset/path/reference is required" % (prefix, oid))
             else:
                 key = asset_keys[0]
-                require_file(work, obj[key], "%s.%s.%s" % (prefix, oid, key), errors)
+                asset_path = require_file(work, obj[key], "%s.%s.%s" % (prefix, oid, key), errors)
+                if asset_path and os.path.isfile(asset_path):
+                    asset_sha256[obj[key]] = sha256_file(asset_path)
             stage = obj.get("stage")
             if not isinstance(stage, (str, int)) or isinstance(stage, bool) or not str(stage).strip():
                 errors.append("%s %s: stage is required" % (prefix, oid))
@@ -283,30 +827,48 @@ def validate_registry(config_path, work):
             object_reports.append({"id": oid, "stage": stage, "required": obj.get("required"), "count": count})
 
         outputs = output_entries(figure)
+        artifact_reports = []
         if not outputs:
             errors.append(prefix + ".output(s) is required")
         for output in outputs:
             generated = output["generated"]
             if generated:
-                require_file(work, output["path"], prefix + ".output", errors, nonempty=True)
+                output_path = require_file(work, output["path"], prefix + ".output", errors, nonempty=True)
             else:
+                output_path = None
                 try:
                     safe_path(work, output["path"])
                 except ValueError as exc:
                     errors.append("%s.output: %s" % (prefix, exc))
+            if output_path and os.path.isfile(output_path) and isinstance(output.get("path"), str):
+                output["sha256"] = sha256_file(output_path)
+                asset_sha256[output["path"]] = output["sha256"]
+                if generated and output["path"].lower().endswith(".svg") and os.path.getsize(output_path) > 0 and source_path:
+                    artifact = audit_generated_svg(source_path, output_path, figure, output, orientation, global_style)
+                    artifact["declared_path"] = output["path"]
+                    artifact_reports.append(artifact)
+                    for artifact_check in artifact["checks"]:
+                        if not artifact_check["pass"]:
+                            errors.append("%s.output %s: %s failed" % (prefix, output["path"], artifact_check["name"]))
         figure_reports.append({"id": fid, "node_count": node_count,
-                               "objects": object_reports, "outputs": outputs})
+                               "objects": object_reports, "outputs": outputs, "artifacts": artifact_reports,
+                               "all_pass": all(item["all_pass"] for item in artifact_reports)})
 
+    svg_artifacts = [artifact for figure in figure_reports for artifact in figure.get("artifacts", [])]
+    check("generated_svg_artifacts", all(item["all_pass"] for item in svg_artifacts),
+          {"audited_svg_count": len(svg_artifacts),
+           "failed_svg_count": sum(not item["all_pass"] for item in svg_artifacts)})
     check("structure_and_paths", not errors, {"figure_count": len(figures)})
     report = {
-        "all_pass": not errors,
+        "all_pass": not errors and all(item["pass"] for item in checks),
         "config": os.path.abspath(config_path),
         "work": os.path.abspath(work),
         "checks": checks,
+        "asset_sha256": asset_sha256,
         "figures": figure_reports,
         "errors": errors,
         "warnings": warnings + [
-            "Static registry validation does not generate images or prove visual/node-count fidelity; Agent visual review remains required."
+            "Generated-SVG checks audit real XML/DOM features only; they do not prove scientific generation quality, mechanism fidelity, visual similarity, or actual node counts. Agent visual review remains required."
         ],
     }
     return report
@@ -316,7 +878,7 @@ def command_validate(args):
     report = validate_registry(args.config, args.work)
     report_path = os.path.join(os.path.abspath(args.work), "style_validation.json")
     write_json(report_path, report)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(json.dumps(report, ensure_ascii=True, indent=2))
     return 0 if report["all_pass"] else 1
 
 
@@ -327,7 +889,7 @@ def _self_test():
         output = os.path.join(tmp, "figure.svg")
         for path in (source, asset, output):
             with open(path, "w", encoding="utf-8") as handle:
-                handle.write("<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0'/></svg>\n")
+                handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path d='M0 0'/></svg>\n")
         good = blank_registry(None)
         good.update({
             "case_id": "synthetic-style",

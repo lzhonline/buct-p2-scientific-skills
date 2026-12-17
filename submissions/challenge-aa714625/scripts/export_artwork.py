@@ -18,11 +18,14 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import traceback
 import uuid
+import zlib
 
 FORMATS = {"tiff": "tiff", "tif": "tiff", "pdf": "pdf", "eps": "eps"}
 UNIT_TO_INCH = {"in": 1.0, "inch": 1.0, "inches": 1.0,
@@ -155,6 +158,20 @@ def normalize_settings(config):
         max_bytes = int(finite_positive(max_bytes, "max_bytes"))
         if max_bytes < 1:
             raise ValueError("max_bytes must be at least one byte")
+    require_render = pick(config, ("require_render", "render_required"), False)
+    if not isinstance(require_render, bool):
+        raise ValueError("require_render must be boolean")
+    max_edge_ink_fraction = pick(config, ("max_edge_ink_fraction", "maximum_edge_ink_fraction"))
+    if max_edge_ink_fraction is not None:
+        if (isinstance(max_edge_ink_fraction, bool) or
+                not isinstance(max_edge_ink_fraction, (int, float)) or
+                not math.isfinite(float(max_edge_ink_fraction)) or
+                not 0 <= float(max_edge_ink_fraction) <= 1):
+            raise ValueError("max_edge_ink_fraction must be a finite number between 0 and 1")
+        max_edge_ink_fraction = float(max_edge_ink_fraction)
+    require_glyph_coverage = pick(config, ("require_glyph_coverage", "glyph_coverage_required"), False)
+    if not isinstance(require_glyph_coverage, bool):
+        raise ValueError("require_glyph_coverage must be boolean")
     font = pick(config, ("font", "fonts"), {})
     if isinstance(font, str):
         font = {"family": font}
@@ -177,7 +194,9 @@ def normalize_settings(config):
     return {"file_name": name, "format": fmt, "width_in": width, "height_in": height,
             "dpi": dpi, "color_mode": mode, "compression": compression,
             "transparent": transparent, "max_bytes": max_bytes, "font_family": font_family,
-            "font_size": font_size, "require_embedded_fonts": embedded, "line_width": line_width}
+            "font_size": font_size, "require_embedded_fonts": embedded, "line_width": line_width,
+            "require_render": require_render, "max_edge_ink_fraction": max_edge_ink_fraction,
+            "require_glyph_coverage": require_glyph_coverage}
 
 
 def rc_params(settings):
@@ -205,6 +224,80 @@ def validate_requested_font(settings):
         raise ValueError("requested font_family is unavailable: %s (%s)" % (family, exc)) from exc
     actual = font_manager.FontProperties(fname=path).get_name()
     return {"requested": family, "resolved": actual, "path": os.path.abspath(path)}
+
+
+def figure_text_values(figure):
+    """Collect every realized Matplotlib Text artist, including annotations and tables."""
+    from matplotlib.text import Text
+    values = []
+    try:
+        artists = figure.findobj(match=Text, include_self=True)
+    except Exception:
+        artists = list(figure.texts)
+        for axes in figure.axes:
+            artists.extend(axes.texts)
+    for index, text_artist in enumerate(artists):
+        try:
+            value = text_artist.get_text()
+        except Exception:
+            continue
+        if value:
+            values.append({"origin": "matplotlib.Text[%d]" % index, "text": str(value)})
+    return values
+
+
+def inspect_glyph_coverage(figure, font_info, settings, add, add_unexecuted):
+    """Check actual text codepoints against the requested font's real cmap."""
+    name = "font_glyph_coverage"
+    required_setting = settings["require_glyph_coverage"]
+    if not font_info:
+        add_unexecuted(name, "No specific font family was requested, so no pre-export font path was available.",
+                       {"require_glyph_coverage": required_setting})
+        if required_setting:
+            add(name, True, False, {"executed": False, "reason": "no requested font path"},
+                "require_glyph_coverage=true requires a resolvable requested font.")
+        return
+    try:
+        from fontTools.ttLib import TTFont
+    except (ImportError, ModuleNotFoundError) as exc:
+        add_unexecuted(name, "fontTools is unavailable; glyph coverage was not claimed.",
+                       {"font_path": font_info["path"], "error": str(exc),
+                        "require_glyph_coverage": required_setting})
+        if required_setting:
+            add(name, True, False, {"executed": False, "font_path": font_info["path"]},
+                "fontTools is required when require_glyph_coverage=true.")
+        return
+    texts = figure_text_values(figure)
+    try:
+        font = TTFont(font_info["path"], lazy=True)
+        try:
+            cmap = font.getBestCmap() or {}
+            codepoints = set(cmap)
+        finally:
+            font.close()
+    except Exception as exc:
+        add_unexecuted(name, "The requested font could not be parsed for glyph coverage: %s" % exc,
+                       {"font_path": font_info["path"], "require_glyph_coverage": required_setting})
+        add(name, True, False, {"executed": False, "font_path": font_info["path"],
+                                "error": "%s: %s" % (type(exc).__name__, str(exc))},
+            "A requested font whose cmap cannot be read has not passed glyph coverage.")
+        return
+    missing = {}
+    for item in texts:
+        for character in item["text"]:
+            if character in "\r\n\t" or ord(character) in codepoints:
+                continue
+            row = missing.setdefault(character, {"character": character,
+                                                  "codepoint": "U+%04X" % ord(character),
+                                                  "origins": []})
+            if item["origin"] not in row["origins"]:
+                row["origins"].append(item["origin"])
+    missing_rows = sorted(missing.values(), key=lambda row: ord(row["character"]))
+    add(name, True, not missing_rows,
+        {"executed": True, "font_path": font_info["path"], "font_family": font_info["resolved"],
+         "cmap_codepoints": len(codepoints), "text_objects": texts,
+         "missing_characters": missing_rows},
+        "Missing characters are required-check failures; no fallback glyph coverage is assumed.")
 
 
 def normalized_font_name(value):
@@ -319,6 +412,166 @@ def pdf_media_box(data):
         return None
 
 
+def strip_pdf_text_and_comments(data):
+    """Blank PDF literal/hex strings and comments while preserving operators."""
+    output = bytearray(data)
+    index = 0
+    length = len(data)
+    while index < length:
+        byte = data[index]
+        if byte == 37:  # % comment
+            end = index + 1
+            while end < length and data[end] not in (10, 13):
+                output[end] = 32
+                end += 1
+            output[index] = 32
+            index = end
+            continue
+        if byte == 40:  # (literal string), including nesting and escapes
+            depth = 1
+            end = index + 1
+            output[index] = 32
+            while end < length and depth:
+                current = data[end]
+                output[end] = 32 if current not in (10, 13) else current
+                if current == 92:  # backslash escape
+                    end += 1
+                    if end < length:
+                        output[end] = 32 if data[end] not in (10, 13) else data[end]
+                elif current == 40:
+                    depth += 1
+                elif current == 41:
+                    depth -= 1
+                end += 1
+            index = end
+            continue
+        if byte == 60 and index + 1 < length and data[index + 1] != 60:  # <hex string>
+            end = data.find(b">", index + 1)
+            end = length - 1 if end < 0 else end
+            for position in range(index, end + 1):
+                if output[position] not in (10, 13):
+                    output[position] = 32
+            index = end + 1
+            continue
+        index += 1
+    # Inline image bytes are not page operators. This conservative removal also
+    # prevents accidental rg/k tokens in BI...ID...EI payloads.
+    return re.sub(rb"(?<![A-Za-z0-9])BI\b.*?\bID\b.*?\bEI(?![A-Za-z0-9])",
+                  lambda match: re.sub(rb"[^\r\n]", b" ", match.group(0)),
+                  bytes(output), flags=re.S)
+
+
+def vector_color_measurements(data, fmt):
+    """Measure color spaces in vector dictionaries and sanitized drawing streams."""
+    markers = {}
+    spaces = set()
+    if fmt == "pdf":
+        non_stream_data = re.sub(rb"stream(?:\r\n|\n|\r).*?endstream", b"stream endstream", data, flags=re.S)
+        scan_parts = [non_stream_data]
+    else:
+        scan_parts = [data]
+    operator_parts = []
+    inflated_streams = 0
+    inflated_bytes = 0
+    stream_errors = 0
+    if fmt == "pdf":
+        # Matplotlib commonly writes RGB content as Flate-compressed rg/RG
+        # operators without a literal /DeviceRGB resource token.  Decode those
+        # real streams with a strict size cap rather than guessing from the header.
+        for match in list(re.finditer(rb"stream(?:\r\n|\n|\r)", data))[:256]:
+            start = match.end()
+            end = data.find(b"endstream", start)
+            if end < 0:
+                continue
+            raw = data[start:end].rstrip(b"\r\n")
+            object_start = data.rfind(b"obj", 0, match.start())
+            dictionary = data[object_start:match.start()] if object_start >= 0 else data[max(0, match.start() - 1024):match.start()]
+            # Font/image/metadata streams are binary payloads, not page drawing operators.
+            is_drawing_stream = not re.search(rb"/Length[123]\b|/Subtype\s*/Image\b|/Type\s*/(?:Metadata|CMap)\b", dictionary)
+            try:
+                inflater = zlib.decompressobj()
+                decoded = inflater.decompress(raw, 32 * 1024 * 1024)
+                if inflater.unconsumed_tail or not decoded:
+                    continue
+                if inflated_bytes + len(decoded) > 64 * 1024 * 1024:
+                    break
+                if is_drawing_stream:
+                    sanitized = strip_pdf_text_and_comments(decoded)
+                    scan_parts.append(sanitized)
+                    operator_parts.append(sanitized)
+                inflated_streams += 1
+                inflated_bytes += len(decoded)
+            except zlib.error:
+                stream_errors += 1
+                if is_drawing_stream and b"/Filter" not in dictionary and raw:
+                    sanitized = strip_pdf_text_and_comments(raw)
+                    scan_parts.append(sanitized)
+                    operator_parts.append(sanitized)
+    scan_data = strip_pdf_text_and_comments(b"\n".join(scan_parts))
+    for token in (b"DeviceRGB", b"DeviceCMYK", b"DeviceGray", b"CalRGB", b"CalGray",
+                  b"ICCBased", b"Lab", b"Indexed", b"Separation", b"DeviceN"):
+        count = len(re.findall(rb"/" + token + rb"\b", scan_data))
+        if count:
+            name = token.decode("ascii")
+            markers[name] = count
+            if name != "ICCBased":
+                spaces.add(name)
+    icc_components = []
+    if markers.get("ICCBased"):
+        for raw in re.findall(rb"/N\s+([134])\b", scan_data):
+            value = int(raw)
+            if value not in icc_components:
+                icc_components.append(value)
+        for value in icc_components:
+            spaces.add({1: "ICCBased_Gray", 3: "ICCBased_RGB", 4: "ICCBased_CMYK"}[value])
+        if not icc_components:
+            spaces.add("ICCBased_unknown")
+    operator_counts = {}
+    if fmt == "eps":
+        operators = {b"setrgbcolor": "DeviceRGB", b"setcmykcolor": "DeviceCMYK",
+                     b"setgray": "DeviceGray"}
+    else:
+        operators = {b"rg": "DeviceRGB", b"RG": "DeviceRGB",
+                     b"k": "DeviceCMYK", b"K": "DeviceCMYK",
+                     b"g": "DeviceGray", b"G": "DeviceGray"}
+    operator_data = scan_data if fmt == "eps" else b"\n".join(operator_parts)
+    for operator, name in operators.items():
+        count = len(re.findall(rb"(?<![A-Za-z0-9/])" + operator + rb"(?![A-Za-z0-9])", operator_data))
+        if count:
+            operator_counts[operator.decode("ascii")] = count
+            spaces.add(name)
+    return {"spaces": sorted(spaces), "markers": markers, "color_operators": operator_counts,
+            "icc_components": sorted(icc_components), "bytes_scanned": len(data),
+            "inflated_streams": inflated_streams, "inflated_bytes": inflated_bytes,
+            "stream_errors": stream_errors}
+
+
+def requested_color_matches(mode, measured):
+    primary = {
+        "RGB": {"DeviceRGB", "ICCBased_RGB", "CalRGB"},
+        "L": {"DeviceGray", "ICCBased_Gray", "CalGray"},
+        "CMYK": {"DeviceCMYK", "ICCBased_CMYK"},
+    }.get(mode)
+    gray = {"DeviceGray", "ICCBased_Gray", "CalGray"}
+    # Black/gray text is legitimate inside RGB and CMYK artwork. The requested
+    # primary space must nevertheless be present and no competing primary is allowed.
+    allowed = primary if mode == "L" else set(primary or set()) | gray
+    actual = set(measured["spaces"])
+    return bool(primary and actual and actual.issubset(allowed) and actual.intersection(primary))
+
+
+def find_pdftoppm():
+    return shutil.which("pdftoppm")
+
+
+def find_ghostscript():
+    for name in ("gs", "gswin64c", "gswin32c", "gswin64", "gswin32"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
 def inspect_pdf(path, settings, add):
     with open(path, "rb") as handle:
         data = handle.read()
@@ -343,8 +596,10 @@ def inspect_pdf(path, settings, add):
         {"font_file_markers": markers},
         "Marker scan only, not a complete font audit. Null means no marker was measurable and embedding was not explicitly required.")
     if settings["color_mode"] is not None:
-        add("pdf_color_mode", True, None, None,
-            "A vector PDF color mode was requested, but this lightweight preflight cannot reliably measure all object color spaces; external prepress validation is required.")
+        colors = vector_color_measurements(data, "pdf")
+        colors["requested"] = settings["color_mode"]
+        add("pdf_color_mode", True, requested_color_matches(settings["color_mode"], colors), colors,
+            "Measured from color-space resources and drawing content streams. Gray text is allowed with RGB/CMYK; the requested primary space must be present and competing primary spaces fail.")
 
 
 def inspect_eps(path, settings, add):
@@ -379,8 +634,227 @@ def inspect_eps(path, settings, add):
         {"transparent_requested": settings["transparent"]},
         "EPS transparency requests are rejected before export.")
     if settings["color_mode"] is not None:
-        add("eps_color_mode", True, None, None,
-            "A vector EPS color mode was requested, but this lightweight preflight cannot reliably measure all object color spaces; external prepress validation is required.")
+        colors = vector_color_measurements(data, "eps")
+        colors["requested"] = settings["color_mode"]
+        add("eps_color_mode", True, requested_color_matches(settings["color_mode"], colors), colors,
+            "Measured from Device* tokens and setrgbcolor/setcmykcolor/setgray operators in the actual EPS bytes; no label-only conversion is accepted.")
+
+
+def convert_vector_color_if_needed(path, settings, add, add_unexecuted, errors):
+    """Use Ghostscript's vector writers only when measured colors do not match."""
+    fmt = settings["format"]
+    mode = settings["color_mode"]
+    if fmt not in ("pdf", "eps") or mode is None:
+        return
+    with open(path, "rb") as handle:
+        before = vector_color_measurements(handle.read(), fmt)
+    if requested_color_matches(mode, before):
+        return
+    name = fmt + "_color_conversion"
+    gs = find_ghostscript()
+    if not gs:
+        add_unexecuted(name,
+                       "Ghostscript was not found; requested vector color conversion was not executed and the original file was retained.",
+                       {"requested": mode, "before": before, "tool": None})
+        return
+    strategies = {"RGB": ("RGB", "/DeviceRGB"), "L": ("Gray", "/DeviceGray"),
+                  "CMYK": ("CMYK", "/DeviceCMYK")}
+    if mode not in strategies:
+        add(name, True, False, {"requested": mode, "before": before, "tool": gs},
+            "This vector color request has no honest pdfwrite/eps2write conversion strategy.")
+        return
+    strategy, process_model = strategies[mode]
+    device = "pdfwrite" if fmt == "pdf" else "eps2write"
+    try:
+        with tempfile.TemporaryDirectory(prefix="artwork_color_conversion_") as temporary_dir:
+            converted = os.path.join(temporary_dir, "converted." + fmt)
+            output_argument = "-sOutputFile=" + converted
+            command = [gs, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dQUIET",
+                       "-sDEVICE=" + device, "-dAutoRotatePages=/None",
+                       "-sColorConversionStrategy=" + strategy,
+                       "-dProcessColorModel=" + process_model,
+                       "-dEmbedAllFonts=true", output_argument, path]
+            try:
+                process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         text=True, encoding="utf-8", errors="replace", timeout=120)
+                returncode = process.returncode
+                stdout = process.stdout[-4000:]
+                stderr = process.stderr[-4000:]
+            except Exception as exc:
+                add(name, True, False, {"executed": True, "command": command, "tool": gs,
+                                        "requested": mode, "before": before,
+                                        "error": "%s: %s" % (type(exc).__name__, str(exc))},
+                    "Ghostscript conversion did not produce a validated replacement; original vector retained.")
+                errors.append({"stage": name, "type": type(exc).__name__, "message": str(exc),
+                               "traceback": traceback.format_exc()})
+                return
+            exists = os.path.isfile(converted)
+            size = os.path.getsize(converted) if exists else 0
+            measured = {"executed": True, "command": command, "tool": gs, "device": device,
+                        "requested": mode, "before": before, "returncode": returncode,
+                        "stdout_tail": stdout, "stderr_tail": stderr,
+                        "output_exists": exists, "output_bytes": size}
+            if returncode != 0 or not exists or size <= 0:
+                add(name, True, False, measured,
+                    "Ghostscript return code and non-empty output checks failed; original vector retained.")
+                errors.append({"stage": name, "type": "ColorConversionError",
+                               "message": "Ghostscript failed with return code %r; output bytes=%d" % (returncode, size)})
+                return
+            with open(converted, "rb") as handle:
+                after = vector_color_measurements(handle.read(), fmt)
+            measured["after"] = after
+            if not requested_color_matches(mode, after):
+                add(name, True, False, measured,
+                    "The converted file's measured color spaces still do not match; original vector retained.")
+                errors.append({"stage": name, "type": "ColorConversionError",
+                               "message": "Converted vector colors do not match requested %s" % mode})
+                return
+            os.replace(converted, path)
+            add(name, True, True, measured,
+                "Ghostscript %s preserved a vector workflow; the replacement was accepted only after byte-level color verification." % device)
+    except Exception as exc:
+        add(name, True, False, {"executed": True, "tool": gs, "requested": mode, "before": before,
+                                "error": "%s: %s" % (type(exc).__name__, str(exc))},
+            "Vector color conversion failed; no success is claimed.")
+        errors.append({"stage": name, "type": type(exc).__name__, "message": str(exc),
+                       "traceback": traceback.format_exc()})
+
+
+def analyze_rendered_image(path):
+    """Return objective ink measurements after compositing transparency on white."""
+    from PIL import Image, ImageChops
+    with Image.open(path) as image:
+        image.load()
+        source_format = image.format
+        source_mode = image.mode
+        rgba = image.convert("RGBA")
+    try:
+        white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        white.alpha_composite(rgba)
+        rgb = white.convert("RGB")
+        difference = ImageChops.difference(rgb, Image.new("RGB", rgb.size, (255, 255, 255)))
+        content_bbox = difference.getbbox()
+        mask = difference.convert("L").point(lambda value: 255 if value else 0)
+        histogram = mask.histogram()
+        ink_pixels = histogram[255]
+        width, height = mask.size
+        pixels = mask.load()
+        edge_total = 0
+        edge_ink = 0
+        if width and height:
+            coordinates = set()
+            coordinates.update((x, 0) for x in range(width))
+            coordinates.update((x, height - 1) for x in range(width))
+            coordinates.update((0, y) for y in range(height))
+            coordinates.update((width - 1, y) for y in range(height))
+            edge_total = len(coordinates)
+            edge_ink = sum(1 for x, y in coordinates if pixels[x, y])
+        return {"pillow_readable": True, "source_format": source_format, "source_mode": source_mode,
+                "pixels": [width, height], "content_bbox": list(content_bbox) if content_bbox else None,
+                "ink_pixels": ink_pixels, "ink_fraction": ink_pixels / float(width * height) if width and height else 0.0,
+                "nonblank": bool(content_bbox and ink_pixels),
+                "edge_ink_pixels": edge_ink, "edge_pixel_count": edge_total,
+                "edge_ink_fraction": edge_ink / float(edge_total) if edge_total else 0.0}
+    finally:
+        rgba.close()
+
+
+def render_artwork(path, settings, add, add_unexecuted, errors):
+    """Really render vector output (or load TIFF) and reject blank/failed renders."""
+    fmt = settings["format"]
+    name = fmt + "_render"
+    required_setting = settings["require_render"]
+    if fmt == "tiff":
+        try:
+            measured = analyze_rendered_image(path)
+            measured.update({"executed": True, "renderer": "Pillow", "output_bytes": os.path.getsize(path)})
+            add(name, True, measured["nonblank"], measured,
+                "TIFF was loaded with Pillow and checked for actual non-white ink.")
+            threshold = settings["max_edge_ink_fraction"]
+            add("tiff_render_edge_ink", threshold is not None,
+                measured["edge_ink_fraction"] <= threshold if threshold is not None else None,
+                {"edge_ink_fraction": measured["edge_ink_fraction"], "max_edge_ink_fraction": threshold},
+                "Informational unless max_edge_ink_fraction is configured.")
+        except Exception as exc:
+            add(name, True, False, {"executed": True, "renderer": "Pillow",
+                                    "error": "%s: %s" % (type(exc).__name__, str(exc))},
+                "TIFF Pillow load or ink analysis failed.")
+            errors.append({"stage": name, "type": type(exc).__name__, "message": str(exc),
+                           "traceback": traceback.format_exc()})
+        return
+
+    pdftoppm = find_pdftoppm() if fmt == "pdf" else None
+    gs = find_ghostscript()
+    tool = pdftoppm or gs
+    if not tool:
+        measured = {"executed": False, "renderer": None, "pdftoppm": pdftoppm, "ghostscript": gs}
+        add(name, required_setting, False if required_setting else None, measured,
+            "No rendering tool was available; rendering is unexecuted, not passed.")
+        add_unexecuted(name, "Neither the preferred PDF renderer nor Ghostscript was available." if fmt == "pdf"
+                       else "Ghostscript was not available for EPS rendering.", measured)
+        return
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="artwork_render_") as temporary_dir:
+            prefix = os.path.join(temporary_dir, "first-page")
+            rendered = prefix + ".png"
+            if pdftoppm:
+                command = [pdftoppm, "-f", "1", "-l", "1", "-singlefile", "-png", "-r", "150", path, prefix]
+                renderer = "pdftoppm"
+            else:
+                rendered = os.path.join(temporary_dir, "first-page.png")
+                command = [gs, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dQUIET", "-sDEVICE=png16m", "-r150"]
+                if fmt == "eps":
+                    command.append("-dEPSCrop")
+                else:
+                    command.extend(["-dFirstPage=1", "-dLastPage=1"])
+                command.extend(["-sOutputFile=" + rendered, path])
+                renderer = "ghostscript"
+            try:
+                process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         text=True, encoding="utf-8", errors="replace", timeout=120)
+                returncode = process.returncode
+                stdout = process.stdout[-4000:]
+                stderr = process.stderr[-4000:]
+            except Exception as exc:
+                add(name, True, False, {"executed": True, "renderer": renderer, "command": command,
+                                        "error": "%s: %s" % (type(exc).__name__, str(exc))},
+                    "The renderer was present and invoked, but execution failed.")
+                errors.append({"stage": name, "type": type(exc).__name__, "message": str(exc),
+                               "traceback": traceback.format_exc()})
+                return
+            exists = os.path.isfile(rendered)
+            size = os.path.getsize(rendered) if exists else 0
+            measured = {"executed": True, "renderer": renderer, "command": command,
+                        "returncode": returncode, "stdout_tail": stdout, "stderr_tail": stderr,
+                        "output_exists": exists, "output_bytes": size, "pillow_readable": False}
+            if returncode != 0 or not exists or size <= 0:
+                add(name, True, False, measured,
+                    "Renderer return code, output existence and non-empty file checks are mandatory.")
+                errors.append({"stage": name, "type": "RenderError",
+                               "message": "%s returned %r; rendered output bytes=%d" % (renderer, returncode, size)})
+                return
+            try:
+                measured.update(analyze_rendered_image(rendered))
+            except Exception as exc:
+                measured["error"] = "%s: %s" % (type(exc).__name__, str(exc))
+                add(name, True, False, measured, "The rendered PNG was not readable by Pillow.")
+                errors.append({"stage": name, "type": type(exc).__name__, "message": str(exc),
+                               "traceback": traceback.format_exc()})
+                return
+            add(name, True, measured["nonblank"], measured,
+                "The first page was really rendered; a non-empty readable image must contain non-white ink.")
+            threshold = settings["max_edge_ink_fraction"]
+            add(fmt + "_render_edge_ink", threshold is not None,
+                measured["edge_ink_fraction"] <= threshold if threshold is not None else None,
+                {"edge_ink_fraction": measured["edge_ink_fraction"], "max_edge_ink_fraction": threshold},
+                "Outer-pixel ink is informational unless max_edge_ink_fraction is configured; no default threshold rejects artwork.")
+    except Exception as exc:
+        add(name, True, False, {"executed": True, "renderer": tool,
+                                "error": "%s: %s" % (type(exc).__name__, str(exc))},
+            "Render setup, execution or cleanup failed; no rendered pass is claimed.")
+        errors.append({"stage": name, "type": type(exc).__name__, "message": str(exc),
+                       "traceback": traceback.format_exc()})
 
 
 def remove_temporary(path):
@@ -404,6 +878,14 @@ def export_artwork(config_path, script_path, output_dir):
     preflight_path = os.path.join(output_dir, "preflight.json")
     checks = []
     errors = []
+    unexecuted_checks = [
+        {"name": "visual_review", "executed": False, "pass": None,
+         "note": "Agent must visually inspect the real exported artwork; export preflight does not assess aesthetics or scientific correctness."},
+        {"name": "LibreOffice_validation", "executed": False, "pass": None,
+         "note": "LibreOffice was not invoked and no compatibility claim is made."},
+        {"name": "Acrobat_preflight", "executed": False, "pass": None,
+         "note": "Adobe Acrobat was not invoked and no Acrobat preflight claim is made."},
+    ]
     output_path = None
     source_tiff = None
     figure = None
@@ -412,6 +894,12 @@ def export_artwork(config_path, script_path, output_dir):
         checks.append({"name": name, "required": bool(required), "measured": measured,
                        "pass": passed if passed is None else bool(passed),
                        **({"note": note} if note else {})})
+
+    def add_unexecuted(name, note, measured=None):
+        item = {"name": name, "executed": False, "pass": None, "note": note}
+        if measured is not None:
+            item["measured"] = measured
+        unexecuted_checks.append(item)
 
     settings = None
     try:
@@ -430,6 +918,9 @@ def export_artwork(config_path, script_path, output_dir):
         with matplotlib.rc_context(rc=rc_params(settings)):
             figure = load_figure(script_path)
             figure.set_size_inches(settings["width_in"], settings["height_in"], forward=True)
+            # Realize automatic tick labels before collecting the Figure's actual text.
+            figure.canvas.draw()
+            inspect_glyph_coverage(figure, font_info, settings, add, add_unexecuted)
             save_kwargs = {"format": settings["format"], "dpi": settings["dpi"],
                            "transparent": settings["transparent"]}
             if settings["format"] == "tiff" and settings["compression"]:
@@ -469,12 +960,14 @@ def export_artwork(config_path, script_path, output_dir):
                 if not os.path.exists(source_tiff):
                     source_tiff = None
         add("export_completed", True, True, {"path": output_path, "bytes": os.path.getsize(output_path)})
+        convert_vector_color_if_needed(output_path, settings, add, add_unexecuted, errors)
         if settings["format"] == "tiff":
             inspect_tiff(output_path, settings, add)
         elif settings["format"] == "pdf":
             inspect_pdf(output_path, settings, add)
         else:
             inspect_eps(output_path, settings, add)
+        render_artwork(output_path, settings, add, add_unexecuted, errors)
         size = os.path.getsize(output_path)
         add("maximum_file_bytes", settings["max_bytes"] is not None,
             settings["max_bytes"] is None or size <= settings["max_bytes"],
@@ -500,14 +993,7 @@ def export_artwork(config_path, script_path, output_dir):
         "requirements": os.path.abspath(config_path), "figure_script": os.path.abspath(script_path),
         "output_directory": output_dir, "output_file": output_path,
         "resolved_settings": settings, "checks": checks, "errors": errors,
-        "unexecuted_checks": [
-            {"name": "visual_review", "executed": False, "pass": None,
-             "note": "Agent must visually inspect the real exported artwork; export preflight does not assess aesthetics or scientific correctness."},
-            {"name": "LibreOffice_validation", "executed": False, "pass": None,
-             "note": "LibreOffice was not invoked and no compatibility claim is made."},
-            {"name": "Acrobat_preflight", "executed": False, "pass": None,
-             "note": "Adobe Acrobat was not invoked and no Acrobat preflight claim is made."},
-        ],
+        "unexecuted_checks": unexecuted_checks,
     }
     write_json(preflight_path, report)
     return report

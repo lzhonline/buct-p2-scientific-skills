@@ -10,11 +10,14 @@ was truthful, so the Agent must still inspect the real rendered output.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 SOURCE_KEYS = ("source", "original", "from", "current", "incorrect", "before", "old", "原文", "错误文字")
 TARGET_KEYS = ("expected", "target", "to", "corrected", "replacement", "after", "new", "text", "修正后", "目标文字")
@@ -299,6 +302,336 @@ def layout_check(observed, names):
     return {"recorded": False, "pass": False, "measured": None}
 
 
+def artifact_check(checks, errors, name, passed, measured, note=None):
+    checks.append({"name": name, "required": True, "measured": measured,
+                   "pass": bool(passed), **({"note": note} if note else {})})
+    if not passed:
+        errors.append("artifact check failed: %s" % name)
+
+
+def artifact_file(observed, key, problems):
+    value = observed.get(key)
+    if not isinstance(value, str) or not value.strip():
+        problems.append("%s must be a non-empty path string" % key)
+        return None
+    path = os.path.abspath(value)
+    if not os.path.isfile(path):
+        problems.append("%s file does not exist: %s" % (key, value))
+        return None
+    return path
+
+
+def bitmap_regions(value, size):
+    problems = []
+    regions = []
+    if not isinstance(value, list) or not value:
+        return [], ["target_regions must be a non-empty array of pixel rectangles"]
+    for index, record in enumerate(value):
+        if not isinstance(record, dict):
+            problems.append("target_regions[%d] must be an object" % index)
+            continue
+        normalized = {}
+        for key in ("x", "y", "width", "height"):
+            item = record.get(key)
+            if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item) or int(item) != item:
+                problems.append("target_regions[%d].%s must be a finite integer" % (index, key))
+            else:
+                normalized[key] = int(item)
+        if len(normalized) != 4:
+            continue
+        x, y, width, height = (normalized[key] for key in ("x", "y", "width", "height"))
+        if x < 0 or y < 0 or width <= 0 or height <= 0 or (size and (x + width > size[0] or y + height > size[1])):
+            problems.append("target_regions[%d] is empty, negative, or outside the bitmap" % index)
+        else:
+            regions.append(normalized)
+    return regions, problems
+
+
+def audit_bitmap(observed):
+    checks, errors = [], []
+    problems = []
+    source_path = artifact_file(observed, "source_image", problems)
+    edited_path = artifact_file(observed, "edited_image", problems)
+    tolerance = observed.get("tolerance", observed.get("bitmap_tolerance", 0))
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(tolerance) or not 0 <= tolerance <= 64:
+        problems.append("tolerance must be a number from 0 through 64; larger values can conceal non-target edits")
+        tolerance = 0
+    source = edited = None
+    size = None
+    try:
+        from PIL import Image, ImageChops, ImageDraw
+    except ImportError as exc:
+        artifact_check(checks, errors, "bitmap_inputs", False, {"error": "Pillow is required: %s" % exc})
+        artifact_check(checks, errors, "bitmap_non_target_diff", False, {"executed": False})
+        return checks, errors, None
+    try:
+        if source_path:
+            source = Image.open(source_path)
+            source.load()
+        if edited_path:
+            edited = Image.open(edited_path)
+            edited.load()
+    except Exception as exc:
+        problems.append("cannot decode bitmap: %s" % exc)
+    if source is not None and edited is not None:
+        size = edited.size
+        if source.size != edited.size:
+            problems.append("source_image and edited_image dimensions differ: %r != %r" % (source.size, edited.size))
+    elif edited is not None:
+        size = edited.size
+    elif source is not None:
+        size = source.size
+    regions, region_problems = bitmap_regions(observed.get("target_regions"), size)
+    problems.extend(region_problems)
+    measured_inputs = {"source_image": source_path, "edited_image": edited_path,
+                       "source_size": source.size if source is not None else None,
+                       "edited_size": edited.size if edited is not None else None,
+                       "target_regions": regions, "tolerance": tolerance, "errors": problems}
+    artifact_check(checks, errors, "bitmap_inputs", not problems, measured_inputs)
+    if problems or source is None or edited is None:
+        artifact_check(checks, errors, "bitmap_non_target_diff", False, {"executed": False, "errors": problems})
+        return checks, errors, size
+
+    source_rgba = source.convert("RGBA")
+    edited_rgba = edited.convert("RGBA")
+    difference = ImageChops.difference(source_rgba, edited_rgba)
+    channels = difference.split()
+    maximum = channels[0]
+    for channel in channels[1:]:
+        maximum = ImageChops.lighter(maximum, channel)
+    changed = maximum.point(lambda value: 255 if value > tolerance else 0)
+    target_mask = Image.new("L", size, 0)
+    draw = ImageDraw.Draw(target_mask)
+    for region in regions:
+        x, y, width, height = (region[key] for key in ("x", "y", "width", "height"))
+        draw.rectangle((x, y, x + width - 1, y + height - 1), fill=255)
+    target_pixels = target_mask.histogram()[255]
+    outside_pixels = size[0] * size[1] - target_pixels
+    if outside_pixels <= 0:
+        artifact_check(checks, errors, "bitmap_non_target_diff", False,
+                       {"executed": False, "error": "target_regions cover the entire bitmap; no non-target pixels remain to audit",
+                        "target_regions": regions, "dimensions": list(size)})
+        return checks, errors, size
+    outside = Image.new("L", size, 0)
+    outside.paste(changed, mask=ImageChops.invert(target_mask))
+    changed_outside = outside.histogram()[255]
+    ratio = changed_outside / outside_pixels if outside_pixels else 0.0
+    measured = {"executed": True, "tolerance": tolerance, "non_target_different_pixels": changed_outside,
+                "non_target_pixels": outside_pixels, "non_target_different_ratio": ratio,
+                "target_regions": regions, "dimensions": list(size)}
+    artifact_check(checks, errors, "bitmap_non_target_diff", changed_outside == 0, measured,
+                   "A pixel differs when any RGBA channel differs by more than tolerance; target rectangles are excluded.")
+    return checks, errors, size
+
+
+def svg_local_tag(element):
+    return element.tag.rsplit("}", 1)[-1] if isinstance(element.tag, str) else ""
+
+
+def svg_canvas(root):
+    view_box = root.get("viewBox")
+    if view_box:
+        try:
+            values = [float(item) for item in re.split(r"[\s,]+", view_box.strip()) if item]
+            if len(values) == 4 and all(math.isfinite(item) for item in values) and values[2] > 0 and values[3] > 0:
+                return values
+        except ValueError:
+            pass
+    dimensions = []
+    for key in ("width", "height"):
+        match = re.fullmatch(r"\s*([+]?(?:\d+(?:\.\d*)?|\.\d+))(?:px)?\s*", root.get(key, ""), re.I)
+        if not match:
+            return None
+        dimensions.append(float(match.group(1)))
+    return tuple(dimensions) if all(item > 0 for item in dimensions) else None
+
+
+def non_target_svg_dom(path, target_ids):
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError, UnicodeError) as exc:
+        raise ValueError("invalid SVG XML in %s: %s" % (path, exc))
+    if svg_local_tag(root) != "svg":
+        raise ValueError("XML root must be <svg>: %s" % path)
+    canvas = svg_canvas(root)
+    indexed = {}
+    parents = {child: parent for parent in root.iter() for child in parent}
+    for element in root.iter():
+        if element.get("id"):
+            indexed.setdefault(element.get("id"), []).append(element)
+    targets = []
+    for target_id in target_ids:
+        matches = indexed.get(target_id, [])
+        if len(matches) != 1:
+            raise ValueError("target element id %r must occur exactly once in %s" % (target_id, path))
+        element = matches[0]
+        if svg_local_tag(element) not in ("text", "tspan"):
+            raise ValueError("target element id %r must be text/tspan, not %s" % (target_id, svg_local_tag(element)))
+        targets.append(element)
+    target_set = set(targets)
+    for element in targets:
+        ancestor = parents.get(element)
+        while ancestor is not None:
+            if ancestor in target_set:
+                raise ValueError("nested target_element_ids are ambiguous")
+            ancestor = parents.get(ancestor)
+    for element in targets:
+        parent = parents[element]
+        # ElementTree.remove() also drops element.tail. Tail text after a tspan is
+        # usually non-target scientific text and must remain part of the DOM diff.
+        if element.tail:
+            siblings = list(parent)
+            position = siblings.index(element)
+            if position:
+                previous = siblings[position - 1]
+                previous.tail = (previous.tail or "") + element.tail
+            else:
+                parent.text = (parent.text or "") + element.tail
+        parent.remove(element)
+    # Pretty-printing whitespace is not a graphical DOM change. Non-whitespace
+    # text, every remaining attribute, and all graphics remain significant.
+    for element in root.iter():
+        if element.text is not None and not element.text.strip():
+            element.text = None
+        if element.tail is not None and not element.tail.strip():
+            element.tail = None
+    serialized = ET.tostring(root, encoding="unicode")
+    canonical = ET.canonicalize(xml_data=serialized, with_comments=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), canvas
+
+
+def audit_svg(observed):
+    checks, errors = [], []
+    problems = []
+    source_path = artifact_file(observed, "source_svg", problems)
+    edited_path = artifact_file(observed, "edited_svg", problems)
+    target_ids = observed.get("target_element_ids")
+    if (not isinstance(target_ids, list) or not target_ids or
+            any(not isinstance(item, str) or not item for item in target_ids) or len(set(target_ids)) != len(target_ids)):
+        problems.append("target_element_ids must be a non-empty array of unique, non-empty strings")
+        target_ids = []
+    canvas = None
+    source_hash = edited_hash = None
+    if not problems:
+        try:
+            source_hash, source_canvas = non_target_svg_dom(source_path, target_ids)
+            edited_hash, edited_canvas = non_target_svg_dom(edited_path, target_ids)
+            canvas = edited_canvas
+            if source_canvas != edited_canvas:
+                problems.append("source_svg and edited_svg canvas dimensions differ")
+        except ValueError as exc:
+            problems.append(str(exc))
+            try:
+                canvas = svg_canvas(ET.parse(edited_path).getroot())
+            except Exception:
+                canvas = None
+    artifact_check(checks, errors, "svg_inputs", not problems,
+                   {"source_svg": source_path, "edited_svg": edited_path,
+                    "target_element_ids": target_ids, "errors": problems})
+    dom_pass = not problems and source_hash is not None and source_hash == edited_hash
+    artifact_check(checks, errors, "svg_non_target_dom_diff", dom_pass,
+                   {"executed": source_hash is not None and edited_hash is not None,
+                    "non_target_changed": source_hash is not None and edited_hash is not None and source_hash != edited_hash,
+                    "source_non_target_canonical_sha256": source_hash,
+                    "edited_non_target_canonical_sha256": edited_hash,
+                    "target_element_ids": target_ids, "errors": problems})
+    return checks, errors, canvas
+
+
+def audit_label_boxes(observed, canvas):
+    checks, errors = [], []
+    if "label_boxes" not in observed:
+        return checks, errors
+    raw = observed.get("label_boxes")
+    problems = []
+    boxes = []
+    if not isinstance(raw, list) or not raw:
+        raw = []
+        problems.append("label_boxes must be a non-empty array when supplied")
+    if canvas is None:
+        problems.append("label_boxes require a measurable edited SVG viewBox/width-height or bitmap canvas")
+    for index, record in enumerate(raw):
+        if not isinstance(record, dict):
+            problems.append("label_boxes[%d] must be an object" % index)
+            continue
+        box = {}
+        for key in ("id", "x", "y", "width", "height", "font_size"):
+            value = record.get(key)
+            if key == "id":
+                if not isinstance(value, str) or not value:
+                    problems.append("label_boxes[%d].id must be non-empty" % index)
+                else:
+                    box[key] = value
+            elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                problems.append("label_boxes[%d].%s must be a finite number" % (index, key))
+            else:
+                box[key] = float(value)
+        if len(box) == 6:
+            boxes.append(box)
+    ids = [box["id"] for box in boxes]
+    duplicate_ids = sorted({item for item in ids if ids.count(item) > 1})
+    if duplicate_ids:
+        problems.append("label_boxes ids must be unique: %s" % duplicate_ids)
+    canvas_bounds = None
+    if canvas is not None:
+        if len(canvas) == 4:
+            canvas_bounds = tuple(float(value) for value in canvas)
+        elif len(canvas) == 2:
+            canvas_bounds = (0.0, 0.0, float(canvas[0]), float(canvas[1]))
+        else:
+            problems.append("unsupported canvas measurement")
+    bounds_failures = []
+    for box in boxes:
+        if box["width"] <= 0 or box["height"] <= 0:
+            bounds_failures.append({"id": box["id"], "reason": "non-positive size"})
+        elif canvas_bounds:
+            x0, y0, canvas_width, canvas_height = canvas_bounds
+            if (box["x"] < x0 - 1e-9 or box["y"] < y0 - 1e-9 or
+                    box["x"] + box["width"] > x0 + canvas_width + 1e-9 or
+                    box["y"] + box["height"] > y0 + canvas_height + 1e-9):
+                bounds_failures.append({"id": box["id"], "reason": "outside canvas", "canvas": list(canvas_bounds)})
+    artifact_check(checks, errors, "label_box_bounds", not problems and not bounds_failures,
+                   {"canvas": list(canvas) if canvas else None, "schema_errors": problems, "failures": bounds_failures})
+    overlaps = []
+    for left_index, left in enumerate(boxes):
+        for right in boxes[left_index + 1:]:
+            overlap_width = min(left["x"] + left["width"], right["x"] + right["width"]) - max(left["x"], right["x"])
+            overlap_height = min(left["y"] + left["height"], right["y"] + right["height"]) - max(left["y"], right["y"])
+            if overlap_width > 0 and overlap_height > 0:
+                overlaps.append({"ids": [left["id"], right["id"]], "overlap_width": overlap_width, "overlap_height": overlap_height})
+    artifact_check(checks, errors, "label_box_overlap", not overlaps, {"overlap_pairs": overlaps})
+    minimum = observed.get("min_font_size", 6.0)
+    minimum_valid = not isinstance(minimum, bool) and isinstance(minimum, (int, float)) and math.isfinite(minimum) and minimum > 0
+    too_small = [{"id": box["id"], "font_size": box["font_size"]} for box in boxes
+                 if box["font_size"] <= 0 or minimum_valid and box["font_size"] < minimum]
+    artifact_check(checks, errors, "label_box_min_font_size", minimum_valid and not too_small,
+                   {"minimum": minimum, "failures": too_small})
+    return checks, errors
+
+
+def audit_real_artifacts(observed):
+    bitmap_keys = {"source_image", "edited_image", "target_regions"}
+    svg_keys = {"source_svg", "edited_svg", "target_element_ids"}
+    has_bitmap = any(key in observed for key in bitmap_keys)
+    has_svg = any(key in observed for key in svg_keys)
+    checks, errors = [], []
+    canvas = None
+    if has_bitmap and has_svg:
+        artifact_check(checks, errors, "artifact_evidence", False,
+                       {"error": "provide exactly one bitmap or SVG artifact pair, not both"})
+    elif has_bitmap:
+        checks, errors, canvas = audit_bitmap(observed)
+    elif has_svg:
+        checks, errors, canvas = audit_svg(observed)
+    else:
+        artifact_check(checks, errors, "artifact_evidence", False,
+                       {"error": "real delivery requires source_image/edited_image/target_regions or source_svg/edited_svg/target_element_ids; observation declarations alone are insufficient"})
+    box_checks, box_errors = audit_label_boxes(observed, canvas)
+    checks.extend(box_checks)
+    errors.extend(box_errors)
+    return checks, errors
+
+
 def verify_plan(plan, observed):
     errors = []
     checks = []
@@ -410,6 +743,8 @@ def verify_plan(plan, observed):
     add("real_output_visual_review", bool(reviewed_output) and method == "agent_visual_review",
         {"reviewed_output": reviewed_output, "observation_method": method},
         "This is a provenance declaration, not OCR or independent proof of visual truth.")
+    artifact_checks, artifact_errors = audit_real_artifacts(observed)
+    errors.extend(artifact_errors)
     errors.extend(["missing labels: %s" % missing] if missing else [])
     errors.extend(["unexpected labels: %s" % unexpected] if unexpected else [])
     errors.extend(["exact text mismatch: %s" % item["id"] for item in mismatches])
@@ -420,8 +755,8 @@ def verify_plan(plan, observed):
     return {
         "pass": not errors and all(item["pass"] for item in checks),
         "case_id": plan.get("case_id"), "target_languages": targets,
-        "checks": checks, "errors": errors,
-        "note": "Audit of supplied observations only; no OCR, translation, rendering, or image editing was executed.",
+        "checks": checks, "artifact_checks": artifact_checks, "errors": errors,
+        "note": "Exact-text and Agent-observation audit plus real bitmap/SVG comparisons; no OCR, translation, rendering, or image editing was executed. Automated checks do not prove scientific quality.",
     }
 
 
@@ -461,10 +796,17 @@ def _self_test():
         write_json(case_file, case)
         plan = build_plan(case_file)
         assert [item["expected"] for item in plan["labels"]] == ["Control (n = 3)", "H₂O at 25 °C"]
+        source_svg = os.path.join(tmp, "source.svg")
+        edited_svg = os.path.join(tmp, "real-output.svg")
+        with open(source_svg, "w", encoding="utf-8") as handle:
+            handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L1 1'/><text id='title'>Control</text><text id='axis'>bad</text></svg>")
+        with open(edited_svg, "w", encoding="utf-8") as handle:
+            handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L1 1'/><text id='title'>Control (n = 3)</text><text id='axis'>H₂O at 25 °C</text></svg>")
         clean_layout = {name: {"checked": True, "issues": []} for name in
                         ("line_breaks", "overlap", "occlusion", "non_target_changes")}
         observed = {
-            "reviewed_output": "real-output.svg", "observation_method": "agent_visual_review",
+            "reviewed_output": edited_svg, "observation_method": "agent_visual_review",
+            "source_svg": source_svg, "edited_svg": edited_svg, "target_element_ids": ["title", "axis"],
             "labels": [{"id": item["id"], "text": item["expected"], "language": "en"} for item in plan["labels"]],
             "extra_labels": [], "unrequested_languages": [], "layout": clean_layout,
         }

@@ -1,6 +1,6 @@
 ---
 name: publication-artwork-export-preflight
-description: S06 科研图规范导出与文件检查。精确支持 export_artwork.py 要求.json 作图脚本.py 输出目录，importlib 加载真实 make_figure()，设置 matplotlib rcParams 并实际 savefig TIFF/PDF/EPS；Pillow 实测 TIFF，检查 PDF/EPS 头尾与物理尺寸、PDF 字体嵌入标记、安全文件名和大小限制，失败仍写 preflight.json 并非零退出，不声称视觉或 LibreOffice/Acrobat 验证。
+description: S06 科研图规范导出与文件检查。精确支持 export_artwork.py 要求.json 作图脚本.py 输出目录，真实 savefig TIFF/PDF/EPS；实测格式、尺寸、字体身份、矢量色彩空间，可用 pdftoppm/Ghostscript 真实渲染并检查空白/边缘，用 fontTools 检查字形覆盖；失败仍写 preflight.json 并非零退出，不声称未执行的视觉或外部软件验证。
 ---
 
 # S06 规范导出与文件检查
@@ -44,7 +44,9 @@ TIFF 先由 matplotlib 渲染到临时文件，再由 Pillow 显式编码为目�
 - **TIFF**：Pillow 实测 `format`、mode、像素、DPI、compression；由 pixels/DPI 计算物理英寸并与要求尺寸比较；检查最大字节数。
 - **PDF**：检查真实 `%PDF-` 头、末尾 `%%EOF`、可解析 MediaBox 的物理尺寸；扫描 `/FontFile`、`/FontFile2`、`/FontFile3` 嵌入标记，并核对实际 BaseFont 是否匹配请求 family。标记扫描不是完整字体审计。显式要求嵌入而未见标记时失败；未要求且无法测量时 `pass=null` 并解释。
 - **EPS**：检查 `%!PS-Adobe`/EPSF 头、`%%BoundingBox` 或 `%%HiResBoundingBox`、尺寸和 `%%EOF`；透明要求明确不兼容。
-- 所有格式：检查真实非空导出与可选 `max_bytes`。要求的检查未知/不可测不能写成通过。
+- 所有格式：检查真实非空导出与可选 `max_bytes`。`max_edge_ink_fraction` 可设置最外圈墨水上限，未设置时该指标仅供参考。要求的检查未知/不可测不能写成通过。
+- **PDF/EPS 色彩与渲染**：从资源标记和真实绘图内容流测量 DeviceRGB/DeviceCMYK/DeviceGray/ICC；目标主空间必须存在，RGB/CMYK 中允许灰度文字。色彩不符时只有 Ghostscript 矢量转换且复测成功才接受，否则失败。PDF 可用 `pdftoppm`、EPS 可用 Ghostscript 真实渲染，检查可读、非空白和内容边缘；工具未执行时记录 `unexecuted_checks`，`require_render=true` 时失败。
+- **字形覆盖**：请求字体且 fontTools 可用时，对 Figure 实际标题、轴文字、刻度和文本逐字符核对 cmap；缺字形失败。`require_glyph_coverage=true` 时工具或字体不可解析也失败。
 
 `errors` 记录真实异常类型、消息和 traceback。即使配置错误、加载失败、保存失败或检查失败，也尽量写 `preflight.json`，CLI 退出非零。`unexecuted_checks` 始终明确视觉检查未执行，LibreOffice 与 Acrobat 未调用、未验证；这些项目不会伪装成 pass。
 

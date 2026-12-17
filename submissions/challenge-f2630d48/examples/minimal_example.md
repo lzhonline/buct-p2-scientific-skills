@@ -39,6 +39,9 @@ Agent 用环境实际提供的图像编辑工具处理 `/app/work` 中的源图�
 {
   "reviewed_output": "/app/output/figure-en.svg",
   "observation_method": "agent_visual_review",
+  "source_svg": "/app/work/source.svg",
+  "edited_svg": "/app/output/figure-en.svg",
+  "target_element_ids": ["title"],
   "labels": [{"id": "旧标题", "text": "H₂O (control; n = 3, 25 °C)", "language": "en"}],
   "extra_labels": [],
   "unrequested_languages": [],
@@ -51,7 +54,7 @@ Agent 用环境实际提供的图像编辑工具处理 `/app/work` 中的源图�
 }
 ```
 
-这份记录必须由真实视觉核对产生；不能根据计划复制后就声称看过图。
+这份记录必须由真实视觉核对产生；不能根据计划复制后就声称看过图。`title` 必须在源和输出 SVG 中各出现一次且为 text/tspan。审计会剔除该目标文本节点并比较其余规范化 DOM；只改标题可通过，轴、曲线、其他标签或属性改变会失败。位图任务则改填 `source_image`、`edited_image` 和覆盖目标文字的 `target_regions`，由 Pillow 实测蒙版外像素差分。
 
 ## 3. 审计与最终 bundle
 

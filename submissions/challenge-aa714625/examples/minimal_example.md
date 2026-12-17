@@ -35,7 +35,9 @@ def make_figure():
   "font": {"family": "DejaVu Sans", "size": 8},
   "line_width": 0.8,
   "transparent": false,
-  "max_bytes": 2000000
+  "max_bytes": 2000000,
+  "require_render": true,
+  "require_glyph_coverage": true
 }
 ```
 
