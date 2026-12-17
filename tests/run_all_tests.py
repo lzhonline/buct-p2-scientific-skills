@@ -39,7 +39,7 @@ def run_one(results, label, python_exe, script, tmp_root):
     combined = (proc.stdout + "\n" + proc.stderr).strip()
     lines = [line for line in combined.splitlines() if line.strip()]
     results.append({"name": label, "exit": proc.returncode,
-                    "tail": lines[-5:]})
+                    "tail": lines[-40:]})
     return proc.returncode == 0
 
 
@@ -84,7 +84,7 @@ def main():
                                       encoding="utf-8", errors="replace", timeout=240)
                 combined = (proc.stdout + "\n" + proc.stderr).strip()
                 results.append({"name": label, "exit": proc.returncode,
-                                "tail": [x for x in combined.splitlines() if x.strip()][-5:]})
+                                "tail": [x for x in combined.splitlines() if x.strip()][-40:]})
             else:
                 run_one(results, label, py, script, tmp_root)
     finally:

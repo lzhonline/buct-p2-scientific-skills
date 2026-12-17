@@ -214,7 +214,7 @@ class PackageIntegrityTests(unittest.TestCase):
 
     def test_evidence_scripts_identical_and_packages_are_text_only(self):
         expected = {
-            "SKILL.md", "README.md", "SUBMISSION.md", "examples/minimal_example.md",
+            "SKILL.md", "README.md", "SUBMISSION.md", "GITHUB_URL.txt", "examples/minimal_example.md",
             "scripts/evidence_map.py", "scripts/slidetool.py",
             "scripts/verify_contract.py", "scripts/finalize_result.py",
         }
