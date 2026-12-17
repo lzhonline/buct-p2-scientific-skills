@@ -6,6 +6,8 @@ _selftest_tmp/
 tests/selftest_tmp/
 
 # OS and editor files
+%SystemDrive%/
+%SystemRoot%/
 .DS_Store
 Thumbs.db
 Desktop.ini
