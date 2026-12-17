@@ -58,6 +58,20 @@ def write_minimal_xlsx(path):
                 row=excel_row, shared=shared, x=index, y=2 * index + 1))
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+            '</Types>')
+        archive.writestr(
+            "_rels/.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/></Relationships>')
+        archive.writestr(
             "xl/workbook.xml",
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
@@ -162,7 +176,7 @@ class AnalysisAuditTests(unittest.TestCase):
             handle.write("group,x,y\nA,1,1\nA,1,1\nB,1,1\nB,1,1\n")
         out_dir = os.path.join(self.base, "out")
         result = analyze.run_pipeline(input_dir, case_path, out_dir, os.path.join(self.base, "work"), max_figures=3)
-        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["status"], "success", json.dumps(result, ensure_ascii=True))
         self.assertFalse(any(fig["chart"] in ("bar", "bar(fallback-svg)", "scatter")
                              for fig in result["results"]["figures"]))
         self.assertTrue(os.path.exists(os.path.join(out_dir, "result.json")))
@@ -194,7 +208,7 @@ class AnalysisAuditTests(unittest.TestCase):
         os.replace(xlsx_path, os.path.join(input_dir, "concrete_like.xlsx"))
         result = analyze.run_pipeline(input_dir, case_path, os.path.join(self.base, "out"),
                                       os.path.join(self.base, "work"), no_figures=True)
-        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["status"], "success", json.dumps(result, ensure_ascii=True))
         self.assertEqual(result["results"]["row_counts"]["concrete_like:Data"]["after_dedup"], 6)
         fit = result["results"]["regressions"][0]
         self.assertEqual((fit["slope"], fit["intercept"], fit["r2"], fit["slope_se"], fit["p_value"]),
@@ -216,7 +230,7 @@ class AnalysisAuditTests(unittest.TestCase):
         connection.close()
         result = analyze.run_pipeline(input_dir, case_path, os.path.join(self.base, "out"),
                                       os.path.join(self.base, "work"), no_figures=True)
-        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["status"], "success", json.dumps(result, ensure_ascii=True))
         self.assertEqual(result["results"]["row_counts"]["iris_like:samples"]["after_dedup"], 6)
         self.assertEqual(result["results"]["correlations"][0]["source_file"], "iris_like.sqlite")
 
