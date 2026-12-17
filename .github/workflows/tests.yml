@@ -19,7 +19,8 @@ jobs:
         with:
           python-version: '3.11'
           cache: pip
+          cache-dependency-path: requirements-dev.txt
       - name: Install test dependencies
         run: python -m pip install -r requirements-dev.txt
       - name: Run synthetic audits, self-tests and package checks
-        run: python tests/run_all_tests.py
+        run: python -B tests/run_all_tests.py
