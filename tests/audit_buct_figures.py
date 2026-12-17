@@ -214,6 +214,95 @@ class StyleRegistryAudit(TempCase):
         result = style.validate_registry(self.write_json("responsive.json", responsive_config), self.tmp)
         self.assertTrue(result["all_pass"], json.dumps(result, ensure_ascii=False))
 
+    def test_inline_style_precedence_for_visibility_and_inherited_fonts(self):
+        config = self.good_config()
+        start = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'>"
+        path = "<path id='node' d='M0 0L10 10' fill='#010203' stroke='#010203' stroke-width='0.6'/>"
+        inline = (start + path + "<text id='title' display='none' visibility='hidden' opacity='0' "
+                  "font-size='0' font-family='Wrong Font' style='display:inline;visibility:visible;"
+                  "opacity:1;font-size:10;font-family:DejaVu Sans' fill='#010203'>H₂O</text></svg>")
+        for name in ("source.svg", "out.svg"):
+            with open(self.path(name), "w", encoding="utf-8") as handle:
+                handle.write(inline)
+        report = style.validate_registry(self.write_json("inline-wins.json", config), self.tmp)
+        self.assertTrue(report["all_pass"], json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["series_metrics"]["svgs"][0]["visible_fonts"], ["dejavu sans"])
+
+        visible_attributes = (inline.replace("display='none'", "display='inline'")
+                              .replace("visibility='hidden'", "visibility='visible'")
+                              .replace("opacity='0'", "opacity='1'")
+                              .replace("font-size='0'", "font-size='10'")
+                              .replace("font-family='Wrong Font'", "font-family='DejaVu Sans'"))
+        with open(self.path("source.svg"), "w", encoding="utf-8") as handle:
+            handle.write(visible_attributes)
+        for style_name, bad_value in (("display", "none"), ("visibility", "hidden"),
+                                      ("opacity", "0"), ("font-size", "0")):
+            with self.subTest(inline_hidden=style_name):
+                good_value = {"display": "inline", "visibility": "visible",
+                              "opacity": "1", "font-size": "10"}[style_name]
+                hidden = visible_attributes.replace("%s:%s" % (style_name, good_value),
+                                                    "%s:%s" % (style_name, bad_value))
+                with open(self.path("out.svg"), "w", encoding="utf-8") as handle:
+                    handle.write(hidden)
+                report = style.validate_registry(self.write_json("inline-hidden-%s.json" % style_name, config), self.tmp)
+                self.assertFalse(report["all_pass"])
+                self.assertTrue(any(check["name"] == "text_remains_editable" and not check["pass"]
+                                    for check in report["figures"][0]["artifacts"][0]["checks"]),
+                                json.dumps(report, ensure_ascii=False))
+        wrong_inline_font = visible_attributes.replace("font-family:DejaVu Sans", "font-family:Wrong Font")
+        with open(self.path("out.svg"), "w", encoding="utf-8") as handle:
+            handle.write(wrong_inline_font)
+        report = style.validate_registry(self.write_json("inline-wrong-font.json", config), self.tmp)
+        self.assertFalse(report["all_pass"])
+        self.assertTrue(any(check["name"] == "svg_font_family" and not check["pass"]
+                            for check in report["figures"][0]["artifacts"][0]["checks"]))
+
+    def test_series_real_metrics_font_enforcement_and_asset_hash_summary(self):
+        config = self.good_config()
+        second = copy.deepcopy(config["figures"][0])
+        second.update({"id": "two", "source": "source-two.svg",
+                       "output": [{"path": "out-two.svg", "generated": True}]})
+        config["figures"].append(second)
+        start = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'>"
+        source_two = start + "<path id='node' d='M0 0L10 10' fill='#A0B0C0DD' stroke='#010203' stroke-width='0.6'/>" + \
+                     "<text id='title' font-family='DejaVu Sans' fill='#010203'>H₂O</text></svg>"
+        for name in ("source-two.svg", "out-two.svg"):
+            with open(self.path(name), "w", encoding="utf-8") as handle:
+                handle.write(source_two)
+        report = style.validate_registry(self.write_json("series-good.json", config), self.tmp)
+        self.assertTrue(report["all_pass"], json.dumps(report, ensure_ascii=False))
+        self.assertIn("series_checks", report)
+        self.assertEqual(report["series_metrics"]["svg_count"], 2)
+        for metric in report["series_metrics"]["svgs"]:
+            self.assertEqual(len(metric["svg_sha256"]), 64)
+            self.assertEqual(metric["visible_fonts"], ["dejavu sans"])
+            self.assertIn("#010203", metric["colors"])
+            self.assertEqual(metric["stroke_widths"], ["0.6"])
+            self.assertEqual(metric["source_visible_text_count"], 1)
+            self.assertEqual(metric["output_visible_text_count"], 1)
+            self.assertEqual(metric["preserve_id_geometry_difference_count"], 0)
+        differences = report["series_metrics"]["cross_figure_declared_set_differences"]
+        self.assertTrue(differences["colors"]["different"])
+        self.assertFalse(differences["visible_fonts"]["different"])
+        self.assertEqual(report["series_metrics"]["assets"]["missing"], [])
+        self.assertGreater(report["series_metrics"]["assets"]["reused_hash_count"], 0)
+        self.assertTrue(next(check for check in report["series_checks"]
+                             if check["name"] == "series_cross_figure_declared_sets")["pass"])
+
+        # A hidden global-font declaration must not satisfy a second enforced figure
+        # whose real visible title has no direct/inherited global family.
+        bypass = start + "<path id='node' d='M0 0L10 10' fill='#A0B0C0DD' stroke='#010203' stroke-width='0.6'/>" + \
+                 "<text id='title' fill='#010203'>H₂O</text>" + \
+                 "<text opacity='0' font-family='DejaVu Sans'>spoof</text></svg>"
+        with open(self.path("out-two.svg"), "w", encoding="utf-8") as handle:
+            handle.write(bypass)
+        report = style.validate_registry(self.write_json("series-font-bypass.json", config), self.tmp)
+        self.assertFalse(report["all_pass"])
+        font_check = next(check for check in report["series_checks"]
+                          if check["name"] == "series_enforced_global_font")
+        self.assertFalse(font_check["pass"])
+        self.assertTrue(font_check["measured"]["failures"])
+
     def test_escape_missing_bad_hex_duplicate_stage_and_empty_output_fail(self):
         mutations = []
         item = self.good_config(); item["figures"][0]["source"] = "../source.svg"; mutations.append(item)
@@ -224,7 +313,11 @@ class StyleRegistryAudit(TempCase):
         item = self.good_config(); item["figures"][0]["node_count"] = 0; mutations.append(item)
         for index, candidate in enumerate(mutations):
             path = self.write_json("bad-%d.json" % index, candidate)
-            self.assertFalse(style.validate_registry(path, self.tmp)["all_pass"])
+            report = style.validate_registry(path, self.tmp)
+            self.assertFalse(report["all_pass"])
+            if index == 1:
+                self.assertGreater(report["series_metrics"]["assets"]["missing_count"], 0)
+                self.assertEqual(report["series_metrics"]["assets"]["missing"][0]["path"], "absent.svg")
         candidate = self.good_config()
         with open(self.path("out.png"), "w", encoding="utf-8"):
             pass
@@ -246,7 +339,7 @@ class LabelcheckAudit(TempCase):
                          "<path id='curve' d='M0 0L10 10'/><text id='title'>old title</text></svg>")
         with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
             handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
-                         "<path id='curve' d='M0 0L10 10'/><text id='title'>H₂O (control; n = 3, 25 °C)</text></svg>")
+                         "<path id='curve' d='M0 0L10 10'/><text id='title' xml:lang='en'>H₂O (control; n = 3, 25 °C)</text></svg>")
         return plan
 
     def observed(self, plan):
@@ -261,8 +354,17 @@ class LabelcheckAudit(TempCase):
         }
 
     def test_exact_text_language_extra_and_layout_boundaries(self):
+        from PIL import Image
         plan = self.make_plan()
         observed = self.observed(plan)
+        # Legacy observed.labels remain valid for bitmap delivery, where no SVG map exists.
+        Image.new("RGBA", (40, 20), "white").save(self.path("source.png"))
+        Image.new("RGBA", (40, 20), "white").save(self.path("edited.png"))
+        for key in ("source_svg", "edited_svg", "target_element_ids"):
+            del observed[key]
+        observed.update({"source_image": self.path("source.png"), "edited_image": self.path("edited.png"),
+                         "reviewed_output": self.path("edited.png"),
+                         "target_regions": [{"x": 0, "y": 0, "width": 10, "height": 10}]})
         self.assertTrue(label.verify_plan(plan, observed)["pass"])
         script_path = os.path.join(ROOT, "submissions/challenge-f2630d48/scripts/labelcheck.py")
         observed_path = self.write_json("observed.json", observed)
@@ -284,6 +386,66 @@ class LabelcheckAudit(TempCase):
         item = copy.deepcopy(observed); item["layout"]["overlap"] = {"checked": True, "issues": ["x axis"]}; variants.append(item)
         for candidate in variants:
             self.assertFalse(label.verify_plan(plan, candidate)["pass"])
+
+    def test_real_svg_without_target_map_is_explicitly_unverified(self):
+        plan = self.make_plan()
+        observed = self.observed(plan)
+        report = label.verify_plan(plan, observed)
+        self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["label_text_source"], "unverified_missing_target_element_map")
+        required = next(check for check in report["artifact_checks"]
+                        if check["name"] == "svg_target_element_map_required")
+        self.assertFalse(required["pass"])
+        self.assertEqual(required["measured"]["status"], "unverified")
+        self.assertTrue(required["measured"]["legacy_target_element_ids_retained"])
+        self.assertTrue(required["measured"]["legacy_observed_labels_retained"])
+        # Perfect legacy labels and a clean non-target DOM still cannot replace the map.
+        self.assertTrue(next(check for check in report["checks"] if check["name"] == "exact_label_text")["pass"])
+        self.assertTrue(next(check for check in report["artifact_checks"]
+                             if check["name"] == "svg_non_target_dom_diff")["pass"])
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
+        self.assertTrue(label.verify_plan(plan, observed)["pass"])
+
+    def test_mapped_svg_inline_style_precedence_and_font_family_measurement(self):
+        plan = self.make_plan()
+        expected = plan["labels"][0]["expected"]
+        observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
+        start = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/>"
+        inline = (start + "<text id='title' xml:lang='en' x='10' y='20' display='none' "
+                  "visibility='hidden' opacity='0' font-size='0' font-family='Wrong Font' "
+                  "style='display:inline;visibility:visible;opacity:1;font-size:10;"
+                  "font-family:DejaVu Sans'>" + expected + "</text></svg>")
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(inline)
+        report = label.verify_plan(plan, observed)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        dom = next(check for check in report["artifact_checks"] if check["name"] == "svg_target_text_dom")
+        self.assertEqual(dom["measured"]["labels"][0]["font_family"], "DejaVu Sans")
+
+        visible_attributes = (inline.replace("display='none'", "display='inline'")
+                              .replace("visibility='hidden'", "visibility='visible'")
+                              .replace("opacity='0'", "opacity='1'")
+                              .replace("font-size='0'", "font-size='10'"))
+        for style_name, bad_value in (("display", "none"), ("visibility", "hidden"),
+                                      ("opacity", "0"), ("font-size", "0")):
+            with self.subTest(inline_hidden=style_name):
+                good_value = {"display": "inline", "visibility": "visible",
+                              "opacity": "1", "font-size": "10"}[style_name]
+                hidden = visible_attributes.replace("%s:%s" % (style_name, good_value),
+                                                    "%s:%s" % (style_name, bad_value))
+                with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+                    handle.write(hidden)
+                report = label.verify_plan(plan, observed)
+                self.assertFalse(report["pass"])
+                self.assertFalse(next(check for check in report["artifact_checks"]
+                                      if check["name"] == "svg_target_text_dom")["pass"])
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(visible_attributes.replace("font-family:DejaVu Sans", "font-family:Wrong Font"))
+        report = label.verify_plan(plan, observed)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        dom = next(check for check in report["artifact_checks"] if check["name"] == "svg_target_text_dom")
+        self.assertEqual(dom["measured"]["labels"][0]["font_family"], "Wrong Font")
 
     def test_bitmap_mask_inside_passes_and_outside_change_fails(self):
         from PIL import Image
@@ -326,6 +488,7 @@ class LabelcheckAudit(TempCase):
     def test_svg_target_text_passes_and_non_target_path_fails(self):
         plan = self.make_plan()
         observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
         report = label.verify_plan(plan, observed)
         self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
         diff = next(check for check in report["artifact_checks"] if check["name"] == "svg_non_target_dom_diff")
@@ -356,11 +519,13 @@ class LabelcheckAudit(TempCase):
                          "<text id='fixed'>A<tspan id='target'>New</tspan>CHANGED</text></svg>")
         observed = self.observed(plan)
         observed["target_element_ids"] = ["target"]
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "target"}
         report = label.verify_plan(plan, observed)
         self.assertFalse(report["pass"])
         diff = next(check for check in report["artifact_checks"] if check["name"] == "svg_non_target_dom_diff")
         self.assertTrue(diff["measured"]["non_target_changed"])
         clean = self.observed(self.make_plan())
+        clean["target_element_map"] = {plan["labels"][0]["id"]: "title"}
         clean["label_boxes"] = []
         report = label.verify_plan(plan, clean)
         self.assertFalse(report["pass"])
@@ -373,8 +538,9 @@ class LabelcheckAudit(TempCase):
                            (self.path("edited-label.svg"), "H₂O (control; n = 3, 25 °C)")):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='100 100 200 100'>"
-                             "<path id='curve' d='M100 100L110 110'/><text id='title'>" + text + "</text></svg>")
+                             "<path id='curve' d='M100 100L110 110'/><text id='title' xml:lang='en'>" + text + "</text></svg>")
         observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
         observed["label_boxes"] = [{"id": "title", "x": 100, "y": 100, "width": 50, "height": 20, "font_size": 12}]
         report = label.verify_plan(plan, observed)
         self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
@@ -382,6 +548,7 @@ class LabelcheckAudit(TempCase):
     def test_label_boxes_overlap_and_canvas_checks(self):
         plan = self.make_plan()
         observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
         observed["min_font_size"] = 8
         observed["label_boxes"] = [
             {"id": "title", "x": 5, "y": 5, "width": 80, "height": 15, "font_size": 10},
@@ -394,6 +561,178 @@ class LabelcheckAudit(TempCase):
         overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
         self.assertFalse(overlap["pass"])
         self.assertEqual(overlap["measured"]["overlap_pairs"][0]["ids"], ["title", "axis"])
+
+    def test_target_element_map_real_dom_adversaries_and_data_bbox_overlap(self):
+        plan = self.make_plan()
+        expected = plan["labels"][0]["expected"]
+        source = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/><text id='title-node'>old title</text></svg>"
+        edited = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/><text id='title-node' xml:lang='en'>" + expected + "</text></svg>"
+        with open(self.path("source-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(source)
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(edited)
+        mapped = self.observed(plan)
+        mapped["target_element_map"] = {plan["labels"][0]["id"]: "title-node"}
+        mapped["target_element_ids"] = ["title-node"]
+        report = label.verify_plan(plan, mapped)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["label_text_source"], "edited_svg_real_dom")
+        without_observed_labels = copy.deepcopy(mapped)
+        del without_observed_labels["labels"]
+        del without_observed_labels["target_element_ids"]
+        self.assertTrue(label.verify_plan(plan, without_observed_labels)["pass"])
+
+        # The forged observation says expected, but the real edited DOM is wrong.
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(edited.replace(expected, "SVG ACTUAL TEXT IS WRONG"))
+        forged = label.verify_plan(plan, mapped)
+        self.assertFalse(forged["pass"])
+        self.assertFalse(next(check for check in forged["checks"] if check["name"] == "exact_label_text")["pass"])
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(edited.replace("xml:lang='en'", "xml:lang='zh'"))
+        wrong_language = label.verify_plan(plan, mapped)
+        self.assertFalse(wrong_language["pass"])
+        self.assertFalse(next(check for check in wrong_language["checks"] if check["name"] == "requested_languages_only")["pass"])
+        for name, mutated_svg in (
+            ("hidden", edited.replace("xml:lang='en'", "xml:lang='en' display='none'")),
+            ("duplicate", edited.replace("</svg>", "<text id='title-node' xml:lang='en'>" + expected + "</text></svg>")),
+        ):
+            with self.subTest(name=name):
+                with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+                    handle.write(mutated_svg)
+                report = label.verify_plan(plan, mapped)
+                self.assertFalse(report["pass"])
+                self.assertFalse(next(check for check in report["artifact_checks"]
+                                      if check["name"] == "svg_target_text_dom")["pass"])
+        missing_map = copy.deepcopy(mapped)
+        missing_map["target_element_map"] = {}
+        self.assertFalse(label.verify_plan(plan, missing_map)["pass"])
+        inconsistent = copy.deepcopy(mapped)
+        inconsistent["target_element_ids"] = ["another-node"]
+        self.assertFalse(label.verify_plan(plan, inconsistent)["pass"])
+
+        # Two mapped labels with explicit SVG declarations drive real overlap checks.
+        two_case = {
+            "case_id": "two-label-map", "target_language": "en",
+            "replacements": [
+                {"id": "title-plan", "from": "old title", "to": "New title"},
+                {"id": "axis-plan", "from": "old axis", "to": "Axis label"},
+            ],
+        }
+        two_plan = label.build_plan(self.write_json("two-map-case.json", two_case))
+        two_source = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/><text id='title-node'>old title</text><text id='axis-node'>old axis</text></svg>"
+        with open(self.path("source-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(two_source)
+        two_observed = self.observed(two_plan)
+        two_observed["target_element_map"] = {"title-plan": "title-node", "axis-plan": "axis-node"}
+        two_observed["target_element_ids"] = ["title-node", "axis-node"]
+        # Deliberately false Agent boxes cannot supersede the explicit SVG declarations.
+        two_observed["label_boxes"] = [
+            {"id": "title-node", "x": 10, "y": 10, "width": 40, "height": 15, "font_size": 10},
+            {"id": "axis-node", "x": 100, "y": 60, "width": 40, "height": 15, "font_size": 10},
+        ]
+        two_edited = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/><text id='title-node' xml:lang='en' x='15' y='15' font-size='10' data-bbox='10,10,50,20'>New title</text><text id='axis-node' xml:lang='en' x='45' y='20' font-size='10' bbox='40 15 50 20'>Axis label</text></svg>"
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(two_edited)
+        overlap = label.verify_plan(two_plan, two_observed)
+        self.assertFalse(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
+        box_overlap = next(check for check in overlap["artifact_checks"] if check["name"] == "label_box_overlap")
+        self.assertEqual(box_overlap["measured"]["source"], "svg_data_bbox")
+        self.assertEqual(box_overlap["measured"]["overlap_pairs"][0]["ids"], ["title-node", "axis-node"])
+        self.assertTrue(all(box["source"] == "svg_data_bbox" for box in overlap["derived_label_boxes"]))
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(two_edited.replace("x='45' y='20'", "x='105' y='65'")
+                                    .replace("40 15 50 20", "100 60 50 20"))
+        clean = label.verify_plan(two_plan, two_observed)
+        self.assertTrue(clean["pass"], json.dumps(clean, ensure_ascii=False))
+        anchors = next(check for check in clean["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
+        self.assertTrue(anchors["pass"])
+        self.assertFalse(anchors["measured"]["renderer_computed"])
+        self.assertEqual(anchors["measured"]["duplicate_anchor_pairs"], [])
+
+    def test_data_bbox_requires_parseable_anchor_inside_declaration(self):
+        plan = self.make_plan()
+        expected = plan["labels"][0]["expected"]
+        observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
+        template = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
+                    "<path id='curve' d='M0 0L10 10'/><text id='title' xml:lang='en' %s "
+                    "font-size='10' data-bbox='10,10,50,20'>" + expected + "</text></svg>")
+        for name, anchor in (("outside", "x='90' y='20'"), ("missing", ""),
+                             ("malformed", "x='not-a-number' y='20'")):
+            with self.subTest(anchor=name):
+                with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+                    handle.write(template % anchor)
+                report = label.verify_plan(plan, observed)
+                self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
+                check = next(check for check in report["artifact_checks"]
+                             if check["name"] == "svg_data_bbox_anchors")
+                self.assertFalse(check["pass"])
+                self.assertTrue(check["measured"]["failures"])
+                self.assertFalse(check["measured"]["renderer_computed"])
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(template % "x='15' y='20'")
+        report = label.verify_plan(plan, observed)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        check = next(check for check in report["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
+        self.assertTrue(check["measured"]["anchors"][0]["inside_declared_bbox"])
+
+    def test_coincident_direct_text_anchors_fail_despite_separate_boxes(self):
+        case = {"case_id": "same-anchor-text", "target_language": "en", "replacements": [
+            {"id": "title-plan", "from": "old title", "to": "New title"},
+            {"id": "axis-plan", "from": "old axis", "to": "Axis label"},
+        ]}
+        plan = label.build_plan(self.write_json("same-anchor-text-case.json", case))
+        observed = self.observed(plan)
+        observed["target_element_map"] = {"title-plan": "title-node", "axis-plan": "axis-node"}
+        observed["target_element_ids"] = ["title-node", "axis-node"]
+        source = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
+                  "<text id='title-node' x='20' y='20'>old title</text>"
+                  "<text id='axis-node' x='20' y='20'>old axis</text></svg>")
+        edited = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
+                  "<text id='title-node' xml:lang='en' x='20' y='20' font-size='10' data-bbox='0,0,20,20'>New title</text>"
+                  "<text id='axis-node' xml:lang='en' x='20' y='20' font-size='10' data-bbox='20,20,40,20'>Axis label</text></svg>")
+        for path, content in ((self.path("source-label.svg"), source), (self.path("edited-label.svg"), edited)):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+        report = label.verify_plan(plan, observed)
+        self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
+        overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
+        self.assertTrue(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
+        anchors = next(check for check in report["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
+        self.assertFalse(anchors["pass"])
+        self.assertEqual(len(anchors["measured"]["duplicate_anchor_pairs"]), 1)
+        self.assertTrue(all(item["inside_declared_bbox"] for item in anchors["measured"]["anchors"]))
+
+    def test_coincident_tspan_parent_text_anchors_fail_despite_separate_boxes(self):
+        case = {"case_id": "same-anchor-tspan", "target_language": "en", "replacements": [
+            {"id": "title-plan", "from": "old title", "to": "New title"},
+            {"id": "axis-plan", "from": "old axis", "to": "Axis label"},
+        ]}
+        plan = label.build_plan(self.write_json("same-anchor-tspan-case.json", case))
+        observed = self.observed(plan)
+        observed["target_element_map"] = {"title-plan": "title-node", "axis-plan": "axis-node"}
+        observed["target_element_ids"] = ["title-node", "axis-node"]
+        source = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
+                  "<text id='title-parent' x='20' y='20' font-size='10'><tspan id='title-node'>old title</tspan></text>"
+                  "<text id='axis-parent' x='20' y='20' font-size='10'><tspan id='axis-node'>old axis</tspan></text></svg>")
+        edited = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
+                  "<text id='title-parent' x='20' y='20' font-size='10'><tspan id='title-node' xml:lang='en' data-bbox='0,0,20,20'>New title</tspan></text>"
+                  "<text id='axis-parent' x='20' y='20' font-size='10'><tspan id='axis-node' xml:lang='en' bbox='20 20 40 20'>Axis label</tspan></text></svg>")
+        for path, content in ((self.path("source-label.svg"), source), (self.path("edited-label.svg"), edited)):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+        report = label.verify_plan(plan, observed)
+        self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
+        overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
+        self.assertTrue(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
+        anchors = next(check for check in report["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
+        self.assertFalse(anchors["pass"])
+        self.assertEqual(len(anchors["measured"]["duplicate_anchor_pairs"]), 1)
+        self.assertTrue(all(item["inside_declared_bbox"] for item in anchors["measured"]["anchors"]))
+        self.assertEqual([(item["x_source_element_id"], item["y_source_element_id"])
+                          for item in anchors["measured"]["anchors"]],
+                         [("title-parent", "title-parent"), ("axis-parent", "axis-parent")])
 
     def test_invalid_plan_schema_cannot_be_ignored(self):
         plan = self.make_plan()

@@ -76,6 +76,10 @@ python /skills/weekly-skill/scripts/slidetool.py render --pptx /app/output/deck.
 
 按渲染图复核图轴、引用、公式、字体与遮挡。相对图片路径在 evidence_map、build/adapt 和 audit 中使用同一个 `--root`；未传时 slidetool 按 plan 所在目录解析，不依赖进程 CWD。`audit` 的静态溢出估计和 `evidence_map` 均不能替代视觉或科学审阅；无 LibreOffice 时明确记录“未渲染预览”。
 
+若 deck 含原生数据图，查看 `audit.json.native_chart_checks`：每个 `c:ser` 的 sheet/range、缓存点数、externalData 内嵌 workbook 关系都必须有效，openpyxl 逐值比较必须全部 match。只改缓存或只改 workbook 会失败；缺 openpyxl 为 `unexecuted`，不能写成数据绑定通过；无原生图表是 `informational`，不影响其他检查。
+
+真实 render 还会输出带页码和等比缩略图的 `contact_sheet.png` 及 `render.json`，记录源 PNG/缩略图/接触表真实尺寸。PDF+PNG+接触表齐全才是 `success`，PDF-only 或 Pillow 失败为 `partial`，无渲染器为 `failed`。render 后重跑 audit 可记录对应 PNG 的 `blank_page` 与 `edge_ink`；没有 render.json 时图像检查为 `unexecuted`，`visual_review_passed=false`。
+
 ### 6. 讲稿与交付
 
 讲稿写论证连接：先指图中哪里、解释比较为何成立、强调哪个边界、如何接到下一页。不要把标题和 bullets 换成口语再读一遍；`evidence_map` 查完全重复，`slidetool audit` 再查高重合。

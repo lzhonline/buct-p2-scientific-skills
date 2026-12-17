@@ -15,7 +15,7 @@ ppt-6ad93034/
     └── finalize_result.py
 ```
 
-`slidetool.py` 负责局部生成、编辑和审计，`evidence_map.py` 负责逐页证据与版本约束，两个契约脚本与 `agent-6aefb2fd` 一致。构建/审计依赖 python-pptx 和 Pillow，真实渲染依赖 LibreOffice + pdftoppm。
+`slidetool.py` 负责局部生成、编辑和审计，`evidence_map.py` 负责逐页证据与版本约束，两个契约脚本与 `agent-6aefb2fd` 一致。构建/审计依赖 python-pptx 和 Pillow；原生图表与 workbook 的逐值比较还需 openpyxl，真实渲染依赖 LibreOffice + pdftoppm，接触表生成依赖 Pillow。
 
 ## 数据模型：plan 是每轮的可审计事实源
 
@@ -59,7 +59,7 @@ ppt-6ad93034/
 - 论文表格：`paper.pdf` + `PDF p.6, Table 2`，用于交叉核对，不代替实际绘图数据文件。
 - 替换原生图表为图片时，记录可编辑性退化，不得仍声称“数据绑定已更新”。
 
-`evidence_map` 验证数据定位的格式与文件存在性，但不能打开 PPTX 关系或 Excel 工作簿核对实际系列公式。该核对必须在局部编辑和逐轮 diff 中另行完成。
+`evidence_map` 验证数据定位的格式与文件存在性，但不打开 PPTX；实际系列公式由 `slidetool audit` 的 `native_chart_checks` 核对。该检查用 ZIP/OOXML 读取每个 `c:ser` 的 sheet/range、`numCache`/`strCache` 和 externalData 关系，要求关系指向包内真实 `ppt/embeddings` workbook，并核对公式语法、缓存点数及 range 单元格数。openpyxl 同时以 `data_only=True`/`data_only=False` 读取缓存和公式：公式单元格的 data_only 值为 None 时必须 `fail`/`unverified`，不得把空 `numCache` 的 None 当作相等；有真实缓存才逐值比较，普通非公式空白仍可合理匹配（Excel 日期转换为可解释序列值）。任何不匹配均失败。缺 openpyxl 时状态为 `unexecuted` 且总 audit 不通过；无原生图表时为 `informational`，不因此失败。
 
 ## evidence_map CLI 与输出
 
@@ -104,6 +104,15 @@ python -B scripts/evidence_map.py --self-test
 ```
 
 实际 diff 超出 expected_diff 时，本轮不合格。回退必须来自真实快照并生成一个新版本节点，保存失败历史，不能改写旧 diff。`slidetool.py` 本身不生成 XML diff 或自动回退；这些记录由 Agent 在 `/app/work/versions` 维护，不能虚构工具能力。
+
+## 渲染记录与图像检查
+
+```bash
+python -B scripts/slidetool.py render --pptx after.pptx --outdir previews --dpi 110
+python -B scripts/slidetool.py audit --pptx after.pptx --plan plan.json --out audit.json
+```
+
+真实逐页 PNG 成功后，`render` 生成带页码、等比缩略图和真实源/缩略尺寸的 `contact_sheet.png`，并把页图、接触表、尺寸、状态、错误和 `pptx_sha256` 写入 `previews/render.json`。`status=success` 要求 PDF、逐页 PNG 和接触表全部真实生成且无错误；只有 PDF、缺 Pillow 或接触表失败为 `partial`，缺渲染器为 `failed`，退出码均非零。audit 会发现 deck 旁 `previews/render.json`（或同目录 render.json），但仅在 status 为 success、errors 为空、contact_sheet 存在且 `pptx_sha256` 等于当前 deck 哈希时才执行页图指标；缺 hash 或任何一项不满足都为 `fail`，path 相同不能挽救旧渲染或 partial 接触表失败。随后对 PNG 执行 `blank_page`、`edge_ink`、ink ratio 和真实尺寸检查；空白页失败、边缘墨迹提示人工复核。没有 render.json 时 `rendered_image_checks.status=unexecuted`，`visual_review_passed=false`，绝不把未渲染当作视觉通过。
 
 ## 完整流程与降级
 

@@ -17,7 +17,7 @@ ppt-c7b80f0d/
     └── finalize_result.py    # 保留：诚实 partial 初始化与最终组装
 ```
 
-`slidetool.py` 负责可编辑演示稿构建与审计，`evidence_map.py` 负责论文页级证据检查；契约助手与 `agent-6aefb2fd` 一致。依赖 Python ≥3.9、python-pptx、Pillow；真实预览另需 LibreOffice 和 pdftoppm。`evidence_map.py` 只用标准库。
+`slidetool.py` 负责可编辑演示稿构建与审计，`evidence_map.py` 负责论文页级证据检查；契约助手与 `agent-6aefb2fd` 一致。依赖 Python ≥3.9、python-pptx、Pillow；原生 chart/workbook 逐值核验另需 openpyxl，真实预览需 LibreOffice 和 pdftoppm，接触表需 Pillow。`evidence_map.py` 只用标准库。
 
 ## 推荐流水线
 
@@ -107,6 +107,12 @@ python -B scripts/evidence_map.py validate --plan /app/work/plan.json \
 5. 讲稿是否补充读图顺序、因果边界与转场，而非复述页面。
 6. 结论强度是否不超过原论文，不确定性是否进入页面或 `result.json`。
 
+## 原生图表、接触表与渲染审计
+
+`audit` 新增 `native_chart_checks`：直接解析包内 chart XML/rels，逐系列提取 sheet/range 与 `numCache`/`strCache`，验证 externalData 是指向真实 `ppt/embeddings` workbook 的内部关系，并检查 A1 公式、缓存点数和 range 单元格数。openpyxl 同时用 `data_only=True` 与 `data_only=False` 读取 workbook：公式单元格若没有真实 data_only 缓存（None），该引用为 unverified 且整体失败，不能与空 `numCache` 的 None 伪匹配；有缓存则逐值比较，普通非公式空白单元格可与空缓存匹配，日期按 Excel epoch 解释。缓存或 workbook 篡改均失败。缺 openpyxl 为 `unexecuted` 且 audit 不通过，无原生图表为 `informational`。
+
+`render` 在真实逐页 PNG 后生成带页码、等比缩略图及真实尺寸记录的 `contact_sheet.png`，同时写含 `pptx_sha256` 的 `render.json`。PDF、PNG、接触表齐全且无错误才是 `success`；PDF-only、缺 Pillow 或接触表失败为 `partial`，缺渲染器为 `failed`。render 后再运行一次相同 `audit` 命令，可读取 deck 旁 `previews/render.json`，但 status 非 success、errors 非空、contact_sheet 缺失/不存在、pptx_sha256 缺失或与当前 deck 不符均直接 `fail`，不得仅按 path 接受旧渲染或把 partial 接触表失败转 pass。门控通过后增加 `blank_page`、`edge_ink` 和 ink ratio 指标；未找到渲染记录时为 `rendered_image_checks.status=unexecuted`，不是视觉通过。
+
 ## 保留的 slidetool 审计与限制
 
-`audit` 继续核对可见页数、标题、逐条 bullets、notes、layout、证据页脚、指定图片 SHA-256 和隐藏 Q&A；静态估算文本溢出。`render` 只在真实转换成功时报告 PDF/PNG。缺工具返回非零，必须在结果中标 `partial`/uncertainty，不得伪造预览或把静态通过称为视觉验收。
+`audit` 继续核对可见页数、标题、逐条 bullets、notes、layout、证据页脚、指定图片 SHA-256 和隐藏 Q&A；静态估算文本溢出。`render` 只在真实转换成功时报告 PDF/PNG/接触表。缺工具返回非零，必须在结果中标 `partial`/uncertainty，不得伪造预览或把静态通过称为视觉验收。

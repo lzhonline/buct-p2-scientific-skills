@@ -258,15 +258,29 @@ def inline_style(element):
     return declarations
 
 
+def svg_declaration(element, name):
+    """Inline style wins over the same element's presentation attribute."""
+    style = inline_style(element)
+    return style[name] if name in style else element.get(name)
+
+
+def inherited_svg_declaration(element, parents, name):
+    """Resolve a direct/inherited declaration with inline-style precedence."""
+    current = element
+    while current is not None:
+        declaration = svg_declaration(current, name)
+        if declaration is not None:
+            return declaration
+        current = parents.get(current)
+    return None
+
+
 def svg_element_hidden(element, parents):
     current = element
     while current is not None:
-        style = inline_style(current)
-        display = current.get("display", style.get("display", "")).strip().lower()
-        visibility = current.get("visibility", style.get("visibility", "")).strip().lower()
-        opacity = current.get("opacity", style.get("opacity"))
-        font_size = current.get("font-size", style.get("font-size"))
-        if display == "none" or visibility in ("hidden", "collapse"):
+        display = (svg_declaration(current, "display") or "").strip().lower()
+        opacity = svg_declaration(current, "opacity")
+        if display == "none":
             return True
         if opacity is not None:
             try:
@@ -274,11 +288,17 @@ def svg_element_hidden(element, parents):
                     return True
             except ValueError:
                 pass
-        if font_size is not None:
-            parsed = number_with_unit(font_size)
-            if parsed and parsed[0] <= 0:
-                return True
         current = parents.get(current)
+    # visibility and font-size are inherited and a nearer declaration can
+    # override an ancestor; opacity/display:none on an ancestor cannot be undone.
+    visibility = (inherited_svg_declaration(element, parents, "visibility") or "").strip().lower()
+    if visibility in ("hidden", "collapse"):
+        return True
+    font_size = inherited_svg_declaration(element, parents, "font-size")
+    if font_size is not None:
+        parsed = number_with_unit(font_size)
+        if parsed and parsed[0] <= 0:
+            return True
     return False
 
 
@@ -291,6 +311,42 @@ def visible_svg_text_elements(root):
 
 def visible_svg_texts(root):
     return ["".join(element.itertext()) for element in visible_svg_text_elements(root)]
+
+
+def svg_series_style_metrics(source_root, output_root):
+    """Collect real, per-SVG declarations for the series-level report.
+
+    These are DOM declarations, not a renderer's font substitution or glyph bounds.
+    Keeping them separate from pass/fail palette checks lets a series use different
+    declared data colors without treating that legitimate variation as a font drift.
+    """
+    parents = {child: parent for parent in output_root.iter() for child in parent}
+    visible_fonts = set()
+    visible_text_fonts = []
+    for element in visible_svg_text_elements(output_root):
+        declaration = inherited_svg_declaration(element, parents, "font-family")
+        families = sorted({item.strip().strip("'\"").lower()
+                           for item in (declaration or "").split(",") if item.strip()})
+        visible_fonts.update(families)
+        visible_text_fonts.append({"id": element.get("id"), "declared": declaration,
+                                   "families": families})
+    values = svg_style_values(output_root)
+    colors = set()
+    for name in ("fill", "stroke", "stop-color"):
+        for value in values[name]:
+            colors.add(normalize_color(value) or value.strip())
+    widths_pt = sorted({points for points in (svg_stroke_width_points(item)
+                                              for item in values["stroke-width"])
+                        if points is not None})
+    return {
+        "visible_fonts": sorted(visible_fonts),
+        "visible_text_fonts": visible_text_fonts,
+        "colors": sorted(colors),
+        "stroke_widths": sorted(set(values["stroke-width"])),
+        "stroke_widths_pt": widths_pt,
+        "source_visible_text_count": len(visible_svg_texts(source_root)) if source_root is not None else None,
+        "output_visible_text_count": len(visible_svg_texts(output_root)),
+    }
 
 
 def normalize_color(value):
@@ -368,25 +424,22 @@ def svg_style_checks(root, global_style, figure, output):
     global_fonts = {item.strip().strip("'\"").lower() for item in global_font.split(",") if item.strip()}
     generic_fonts = {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"}
     actual_fonts = []
-    for declaration in values["font-family"]:
-        actual_fonts.extend(item.strip().strip("'\"").lower() for item in declaration.split(",") if item.strip())
-    bad_fonts = sorted(item for item in set(actual_fonts) if item not in global_fonts | generic_fonts)
-    has_text = any(text.strip() for text in visible_svg_texts(root))
-    font_pass = (not bad_fonts and bool(global_fonts) and
-                 (bool(set(actual_fonts).intersection(global_fonts)) or not has_text))
     parents = {child: parent for parent in root.iter() for child in parent}
     invalid_visible_text = []
+    visible_text_fonts = []
     for element in visible_svg_text_elements(root):
-        current = element
-        declaration = None
-        while current is not None and declaration is None:
-            declaration = current.get("font-family", inline_style(current).get("font-family"))
-            current = parents.get(current)
-        if declaration is not None:
-            families = {item.strip().strip("'\"").lower() for item in declaration.split(",") if item.strip()}
-            if not families.intersection(global_fonts):
-                invalid_visible_text.append({"id": element.get("id"), "font-family": declaration})
-    font_pass = font_pass and not invalid_visible_text
+        declaration = inherited_svg_declaration(element, parents, "font-family")
+        families = {item.strip().strip("'\"").lower()
+                    for item in (declaration or "").split(",") if item.strip()}
+        actual_fonts.extend(sorted(families))
+        visible_text_fonts.append({"id": element.get("id"), "declared": declaration,
+                                   "families": sorted(families)})
+        if declaration is not None and not families.intersection(global_fonts):
+            invalid_visible_text.append({"id": element.get("id"), "font-family": declaration})
+    bad_fonts = sorted(item for item in set(actual_fonts) if item not in global_fonts | generic_fonts)
+    has_text = bool(visible_text_fonts)
+    font_pass = (not bad_fonts and bool(global_fonts) and not invalid_visible_text and
+                 (bool(set(actual_fonts).intersection(global_fonts)) or not has_text))
     font_note = None if font_pass else "Every visible text with a direct/inherited font declaration must include the global family; generic or unrelated empty text cannot satisfy this check."
 
     extras = declared_colors(global_style.get("extra_colors", []))
@@ -549,6 +602,13 @@ def image_covers_canvas(element, dimensions):
 def audit_generated_svg(source_path, output_path, figure, output, orientation, global_style):
     checks = []
     output_hash = sha256_file(output_path)
+    series_metrics = {
+        "svg_sha256": output_hash,
+        "visible_fonts": [], "visible_text_fonts": [], "colors": [],
+        "stroke_widths": [], "stroke_widths_pt": [],
+        "source_visible_text_count": None, "output_visible_text_count": None,
+        "preserve_id_geometry_difference_count": None,
+    }
 
     def add(name, passed, measured, note=None):
         checks.append({"name": name, "required": True, "measured": measured,
@@ -559,7 +619,8 @@ def audit_generated_svg(source_path, output_path, figure, output, orientation, g
         add("valid_svg_xml", True, {"root": local_tag(root)})
     except ValueError as exc:
         add("valid_svg_xml", False, {"error": str(exc)})
-        return {"path": output_path, "sha256": output_hash, "checks": checks, "all_pass": False}
+        return {"path": output_path, "sha256": output_hash, "checks": checks,
+                "series_metrics": series_metrics, "all_pass": False}
 
     dimension_pass, dimensions, dimension_errors, canvas = svg_dimensions(root, orientation)
     add("svg_orientation", dimension_pass, dimensions, "; ".join(dimension_errors) if dimension_errors else None)
@@ -611,6 +672,7 @@ def audit_generated_svg(source_path, output_path, figure, output, orientation, g
              "missing_or_converted_source_text": missing_editable},
             "Every non-empty source text element must remain an exact editable output text element.")
 
+    geometry_differences = []
     preserve_ids = figure.get("preserve_ids", output.get("preserve_ids"))
     if preserve_ids not in (None, False):
         if preserve_ids is True:
@@ -679,7 +741,115 @@ def audit_generated_svg(source_path, output_path, figure, output, orientation, g
 
     if figure.get("enforce_svg_style") is True or output.get("enforce_svg_style") is True:
         checks.extend(svg_style_checks(root, global_style, figure, output))
-    return {"path": output_path, "sha256": output_hash, "checks": checks, "all_pass": all(item["pass"] for item in checks)}
+    series_metrics.update(svg_series_style_metrics(source_root, root))
+    if preserve_ids not in (None, False):
+        series_metrics["preserve_id_geometry_difference_count"] = len(geometry_differences)
+    return {"path": output_path, "sha256": output_hash, "checks": checks,
+            "series_metrics": series_metrics, "all_pass": all(item["pass"] for item in checks)}
+
+
+def declared_set_difference(svg_records, field):
+    """Describe cross-SVG declaration differences without outlawing variation."""
+    declared = [set(record.get(field) or []) for record in svg_records]
+    union = set().union(*declared) if declared else set()
+    intersection = set.intersection(*declared) if declared else set()
+    per_svg = []
+    for record, values in zip(svg_records, declared):
+        other_values = set().union(*(item for item in declared if item is not values)) if len(declared) > 1 else set()
+        per_svg.append({
+            "figure_id": record["figure_id"], "path": record["path"],
+            "declared": sorted(values), "missing_from_union": sorted(union - values),
+            "unique_to_this_svg": sorted(values - other_values),
+        })
+    return {
+        "different": any(values != declared[0] for values in declared[1:]) if declared else False,
+        "union": sorted(union), "intersection": sorted(intersection), "per_svg": per_svg,
+    }
+
+
+def build_series_summary(figure_reports, asset_declarations, global_style):
+    svg_records = []
+    for figure in figure_reports:
+        for artifact in figure.get("artifacts", []):
+            record = {"figure_id": figure["id"], "path": artifact.get("declared_path"),
+                      "enforce_svg_style": bool(artifact.get("enforce_svg_style"))}
+            record.update(artifact.get("series_metrics") or {})
+            svg_records.append(record)
+    differences = {field: declared_set_difference(svg_records, field)
+                   for field in ("visible_fonts", "colors", "stroke_widths")}
+
+    missing = [{"path": item["path"], "kind": item["kind"], "figure_id": item["figure_id"],
+                "object_id": item["object_id"]}
+               for item in asset_declarations
+               if item["required"] and (not item["exists"] or not item["sha256"])]
+    by_hash = {}
+    for item in asset_declarations:
+        if item["sha256"]:
+            by_hash.setdefault(item["sha256"], []).append(item)
+    hash_reuse = []
+    for digest, records in sorted(by_hash.items()):
+        paths = sorted({item["path"] for item in records if item["path"]})
+        declarations = [{"path": item["path"], "kind": item["kind"],
+                         "figure_id": item["figure_id"], "object_id": item["object_id"]}
+                        for item in records]
+        if len(records) > 1:
+            hash_reuse.append({"sha256": digest, "paths": paths,
+                               "declaration_count": len(records), "declarations": declarations})
+    asset_metrics = {
+        "declaration_count": len(asset_declarations),
+        "required_declaration_count": sum(item["required"] for item in asset_declarations),
+        "existing_declaration_count": sum(item["exists"] for item in asset_declarations),
+        "unique_existing_path_count": len({item["path"] for item in asset_declarations
+                                           if item["exists"] and item["path"]}),
+        "missing": missing,
+        "missing_count": len(missing),
+        "hash_reuse": hash_reuse,
+        "reused_hash_count": len(hash_reuse),
+    }
+    metrics = {"svg_count": len(svg_records), "svgs": svg_records,
+               "cross_figure_declared_set_differences": differences,
+               "assets": asset_metrics}
+
+    font_rule = global_style.get("font")
+    global_font = font_rule if isinstance(font_rule, str) else font_rule.get("family", "") if isinstance(font_rule, dict) else ""
+    global_fonts = {item.strip().strip("'\"").lower() for item in global_font.split(",") if item.strip()}
+    enforced = [record for record in svg_records if record["enforce_svg_style"]]
+    multi_figure = len({record["figure_id"] for record in enforced}) > 1
+    font_failures = []
+    if multi_figure:
+        for record in enforced:
+            text_fonts = record.get("visible_text_fonts")
+            if text_fonts is None or record.get("output_visible_text_count") is None:
+                font_failures.append({"figure_id": record["figure_id"], "path": record["path"],
+                                      "reason": "real SVG font metrics unavailable"})
+                continue
+            for text in text_fonts:
+                if not global_fonts.intersection(text.get("families") or []):
+                    font_failures.append({"figure_id": record["figure_id"], "path": record["path"],
+                                          "text_id": text.get("id"),
+                                          "declared": text.get("families") or [],
+                                          "required_global_fonts": sorted(global_fonts)})
+    checks = [
+        {"name": "series_svg_metrics", "required": True,
+         "measured": {"svg_count": len(svg_records),
+                      "required_fields": ["svg_sha256", "visible_fonts", "colors", "stroke_widths",
+                                           "source_visible_text_count", "output_visible_text_count",
+                                           "preserve_id_geometry_difference_count"]},
+         "pass": all(record.get("svg_sha256") and record.get("output_visible_text_count") is not None
+                     for record in svg_records)},
+        {"name": "series_asset_hash_coverage", "required": True,
+         "measured": asset_metrics, "pass": not missing,
+         "note": "Required declared assets must exist and have a real SHA-256; hash reuse is reported, not forbidden."},
+        {"name": "series_enforced_global_font", "required": True,
+         "measured": {"applicable": multi_figure, "enforced_svg_count": len(enforced),
+                      "global_fonts": sorted(global_fonts), "failures": font_failures},
+         "pass": not font_failures,
+         "note": "With enforce_svg_style on multiple figures, every visible text element needs a direct/inherited declaration containing the global family."},
+        {"name": "series_cross_figure_declared_sets", "required": False,
+         "measured": differences, "pass": True,
+         "note": "Informational comparison only: declared data-color and stroke-width differences do not fail this check; global-font enforcement is separate."},
+    ]
+    return checks, metrics
 
 
 def validate_registry(config_path, work):
@@ -687,6 +857,21 @@ def validate_registry(config_path, work):
     warnings = []
     checks = []
     asset_sha256 = {}
+    asset_declarations = []
+
+    def record_asset(value, kind, figure_id=None, object_id=None, required=True):
+        full = None
+        try:
+            full = safe_path(work, value)
+        except ValueError:
+            pass
+        exists = bool(full and os.path.isfile(full))
+        asset_declarations.append({
+            "path": value if isinstance(value, str) else None,
+            "kind": kind, "figure_id": figure_id, "object_id": object_id,
+            "required": bool(required), "exists": exists,
+            "sha256": sha256_file(full) if exists else None,
+        })
 
     def check(name, passed, measured=None, note=None):
         checks.append({"name": name, "required": True, "measured": measured,
@@ -739,6 +924,7 @@ def validate_registry(config_path, work):
                 errors.append("global.%s.color must be HEX" % section)
 
     if config.get("reference"):
+        record_asset(config["reference"], "reference")
         reference_path = require_file(work, config["reference"], "reference", errors)
         if reference_path and os.path.isfile(reference_path):
             asset_sha256[config["reference"]] = sha256_file(reference_path)
@@ -761,6 +947,7 @@ def validate_registry(config_path, work):
             errors.append("duplicate figure id: %s" % fid)
         figure_ids.add(fid)
         prefix = "figure %s" % fid
+        record_asset(figure.get("source"), "source", figure_id=fid)
         source_path = require_file(work, figure.get("source"), prefix + ".source", errors)
         if source_path and os.path.isfile(source_path) and isinstance(figure.get("source"), str):
             asset_sha256[figure["source"]] = sha256_file(source_path)
@@ -803,6 +990,7 @@ def validate_registry(config_path, work):
                 errors.append("%s %s: exactly one of asset/path/reference is required" % (prefix, oid))
             else:
                 key = asset_keys[0]
+                record_asset(obj[key], "object", figure_id=fid, object_id=oid)
                 asset_path = require_file(work, obj[key], "%s.%s.%s" % (prefix, oid, key), errors)
                 if asset_path and os.path.isfile(asset_path):
                     asset_sha256[obj[key]] = sha256_file(asset_path)
@@ -832,6 +1020,7 @@ def validate_registry(config_path, work):
             errors.append(prefix + ".output(s) is required")
         for output in outputs:
             generated = output["generated"]
+            record_asset(output.get("path"), "output", figure_id=fid, required=generated)
             if generated:
                 output_path = require_file(work, output["path"], prefix + ".output", errors, nonempty=True)
             else:
@@ -846,6 +1035,7 @@ def validate_registry(config_path, work):
                 if generated and output["path"].lower().endswith(".svg") and os.path.getsize(output_path) > 0 and source_path:
                     artifact = audit_generated_svg(source_path, output_path, figure, output, orientation, global_style)
                     artifact["declared_path"] = output["path"]
+                    artifact["enforce_svg_style"] = figure.get("enforce_svg_style") is True or output.get("enforce_svg_style") is True
                     artifact_reports.append(artifact)
                     for artifact_check in artifact["checks"]:
                         if not artifact_check["pass"]:
@@ -859,11 +1049,17 @@ def validate_registry(config_path, work):
           {"audited_svg_count": len(svg_artifacts),
            "failed_svg_count": sum(not item["all_pass"] for item in svg_artifacts)})
     check("structure_and_paths", not errors, {"figure_count": len(figures)})
+    series_checks, series_metrics = build_series_summary(figure_reports, asset_declarations, global_style)
+    for series_check in series_checks:
+        if not series_check["pass"]:
+            errors.append("series check failed: %s" % series_check["name"])
     report = {
-        "all_pass": not errors and all(item["pass"] for item in checks),
+        "all_pass": not errors and all(item["pass"] for item in checks + series_checks),
         "config": os.path.abspath(config_path),
         "work": os.path.abspath(work),
         "checks": checks,
+        "series_checks": series_checks,
+        "series_metrics": series_metrics,
         "asset_sha256": asset_sha256,
         "figures": figure_reports,
         "errors": errors,
@@ -908,8 +1104,49 @@ def _self_test():
         })
         config = os.path.join(tmp, "series_style.json")
         write_json(config, good)
-        assert validate_registry(config, tmp)["all_pass"]
+        initial = validate_registry(config, tmp)
+        assert initial["all_pass"]
+        assert initial["series_metrics"]["svgs"][0]["svg_sha256"]
+        assert initial["series_metrics"]["assets"]["missing"] == []
+        assert initial["series_metrics"]["assets"]["reused_hash_count"] > 0
         bad_cases = []
+
+        # Inline declarations override presentation attributes in both directions.
+        styled = copy.deepcopy(good)
+        styled["figures"][0]["enforce_svg_style"] = True
+        styled["figures"][0]["preserve_text"] = True
+        inline_svg = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
+                      "<path d='M0 0' fill='#112233' stroke='#112233' stroke-width='0.7'/>"
+                      "<text id='title' display='none' visibility='hidden' opacity='0' font-size='0' "
+                      "font-family='Wrong' style='display:inline;visibility:visible;opacity:1;"
+                      "font-size:10;font-family:DejaVu Sans' fill='#112233'>Kept text</text></svg>")
+        for path in (source, output):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(inline_svg)
+        write_json(config, styled)
+        inline_report = validate_registry(config, tmp)
+        assert inline_report["all_pass"], inline_report
+        with open(output, "w", encoding="utf-8") as handle:
+            handle.write(inline_svg.replace("font-family='Wrong' style=", "font-family='DejaVu Sans' style=")
+                                    .replace("font-family:DejaVu Sans", "font-family:Wrong"))
+        inline_bad = validate_registry(config, tmp)
+        assert not inline_bad["all_pass"]
+        assert any(check["name"] == "svg_font_family" and not check["pass"]
+                   for check in inline_bad["figures"][0]["artifacts"][0]["checks"])
+        bad_cases.append(inline_bad["errors"])
+        with open(output, "w", encoding="utf-8") as handle:
+            handle.write(inline_svg.replace("display='none'", "display='inline'")
+                                    .replace("display:inline", "display:none"))
+        hidden_bad = validate_registry(config, tmp)
+        assert not hidden_bad["all_pass"]
+        assert any(check["name"] == "text_remains_editable" and not check["pass"]
+                   for check in hidden_bad["figures"][0]["artifacts"][0]["checks"])
+        bad_cases.append(hidden_bad["errors"])
+        for path in (source, asset, output):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path d='M0 0'/></svg>\n")
+        write_json(config, good)
+
         mutations = []
         missing = copy.deepcopy(good); missing["figures"][0]["objects"][0]["asset"] = "missing.svg"; mutations.append(missing)
         escape = copy.deepcopy(good); escape["figures"][0]["output"]["path"] = "../escape.svg"; mutations.append(escape)
@@ -929,6 +1166,7 @@ def _self_test():
         with open(output, "w", encoding="utf-8") as handle:
             handle.write("restored")
         result = {"ok": True, "passing_case": True, "failing_cases_detected": len(bad_cases),
+                  "series_metrics": True, "inline_style_precedence": True,
                   "image_generation_claimed": False}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

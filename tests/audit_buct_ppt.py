@@ -230,6 +230,16 @@ class PackageIntegrityTests(unittest.TestCase):
             evidence_hashes.append(digest(root / "scripts" / "evidence_map.py"))
         self.assertEqual(len(set(evidence_hashes)), 1)
 
+    def test_slide_engine_self_test_for_each_package(self):
+        for package in PACKAGES:
+            script = SUBMISSIONS / package / "scripts" / "slidetool.py"
+            with self.subTest(package=package):
+                proc = subprocess.run([sys.executable, "-B", str(script), "--self-test"],
+                                      capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                      timeout=240)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("SELF-TEST PASSED", proc.stdout)
+
     def test_documentation_has_topic_specific_workflows(self):
         required = {
             "ppt-c7b80f0d": ("主线", "论文", "示意图", "claim", "页码"),
@@ -239,7 +249,8 @@ class PackageIntegrityTests(unittest.TestCase):
         docs = ("SKILL.md", "README.md", "SUBMISSION.md", "examples/minimal_example.md")
         for package, terms in required.items():
             combined = "\n".join((SUBMISSIONS / package / name).read_text(encoding="utf-8") for name in docs)
-            for term in terms:
+            for term in terms + ("native_chart_checks", "openpyxl", "data_only=True", "data_only=False",
+                                 "contact_sheet.png", "render.json", "pptx_sha256", "unexecuted"):
                 with self.subTest(package=package, term=term):
                     self.assertIn(term, combined)
             for other in PACKAGES:

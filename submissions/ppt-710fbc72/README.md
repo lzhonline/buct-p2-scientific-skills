@@ -17,7 +17,7 @@ ppt-710fbc72/
     └── finalize_result.py
 ```
 
-`slidetool.py` 负责模板继承、构建与渲染审计，`evidence_map.py` 负责页级证据约束，verify/finalize 与 `agent-6aefb2fd` 一致。Python ≥3.9、python-pptx、Pillow；导出预览需 LibreOffice `soffice` 和 pdftoppm。证据脚本只用标准库。
+`slidetool.py` 负责模板继承、构建与渲染审计，`evidence_map.py` 负责页级证据约束，verify/finalize 与 `agent-6aefb2fd` 一致。Python ≥3.9、python-pptx、Pillow；导出预览需 LibreOffice `soffice` 和 pdftoppm，原生 chart/workbook 逐值比较需 openpyxl，接触表生成需 Pillow。证据脚本只用标准库。
 
 ## 模板继承约定
 
@@ -87,6 +87,8 @@ python -B scripts/evidence_map.py validate --plan plan.json --root /input --out 
 
 `slidetool audit` 只覆盖其中一部分：计划标题/bullets/notes/layout、可见页数、来源页脚、图片哈希和静态文本溢出。完整继承和字体核验需额外 inspect/对象模型检查；最终仍以真实导出图像复核。不要声称脚本自动检查了它未覆盖的格式属性。
 
+对原生 chart，`native_chart_checks` 另行逐系列读取 sheet/range、缓存与 externalData 关系，要求包内 `ppt/embeddings` workbook 真实存在，并用 openpyxl 逐值比对（含 Excel 日期解释）。workbook 同时以 `data_only=True` 和 `data_only=False` 打开：公式单元格若没有真实缓存值（data_only 值为 None），引用标为 `unverified_formula_cached_value_missing` 且检查失败，绝不能与空 `numCache` 的 None 相等；有缓存则正常比较，普通非公式空白单元格仍可匹配空缓存。错误公式、缓存点数不一致、缓存/workbook 漂移均失败；缺 openpyxl 为 `unexecuted`，无原生 chart 为 `informational`。这项检查也不替代图例、轴标题和字体等视觉复核。
+
 ## 运行与诚实降级
 
 ```bash
@@ -94,6 +96,10 @@ python -B scripts/slidetool.py inspect --pptx template.pptx --out template_inspe
 python -B scripts/slidetool.py build --plan plan.json --template template.pptx --out deck.pptx
 python -B scripts/slidetool.py audit --pptx deck.pptx --plan plan.json --out audit.json
 python -B scripts/slidetool.py render --pptx deck.pptx --outdir previews --dpi 110
+# render 后重跑，发现 previews/render.json 并记录 PNG 指标：
+python -B scripts/slidetool.py audit --pptx deck.pptx --plan plan.json --out audit.json
 ```
 
-图片按原像素宽高比适配目标区域，不能分别强制 width/height 拉伸。文本过多时优先精简、合理分页或改用真实 layout；不得靠极小字号隐藏溢出。渲染器或字体缺失、页面适配不完整时写 uncertainty 并保持 partial。只有真实生成 PDF/PNG 才列入 artifacts，不能伪造视觉通过记录。
+真实逐页 PNG 后生成 `contact_sheet.png`：页码清晰、列数随页数合理增长、缩略图等比，并在 `render.json` 记录源 PNG、缩略图和接触表的真实宽高。PDF、PNG、接触表全部存在且无错误才是 `success`；PDF-only、Pillow/接触表失败为 `partial`，无渲染器为 `failed`。最终 audit 只接受 `status=success`、errors 为空、接触表路径存在且文件真实的记录，并强制要求 `pptx_sha256` 与当前 deck 完全相同；缺 hash、hash 漂移、partial/failed 或接触表失败均为 `rendered_image_checks.status=fail`，不能只凭 PPTX path 接受旧渲染。通过门控后才对对应 PNG 记录真实尺寸、`blank_page`、`edge_ink` 和 ink ratio，空白页失败，边缘墨迹提示检查裁切；没有 render.json 时图像检查为 `unexecuted`，`visual_review_passed=false`。
+
+图片按原像素宽高比适配目标区域，不能分别强制 width/height 拉伸。文本过多时优先精简、合理分页或改用真实 layout；不得靠极小字号隐藏溢出。渲染器或字体缺失、页面适配不完整时写 uncertainty 并保持 partial。只有真实生成 PDF/PNG/接触表才列入 artifacts，不能伪造视觉通过记录。

@@ -88,21 +88,23 @@ python -B tests/run_all_tests.py
 python -B tests/run_all_tests.py --slides-python "D:\path\to\python.exe"
 ```
 
-当前 **20/20 检查通过**：
+当前 **21/21 检查通过**：
 
-- 8 套回归审计：通用多步数据分析、可视化引擎、PPT 引擎、契约、新数据题、新绘图题、新 PPT 题，以及真实渲染/色彩/字形预检。
+- 9 套回归审计：通用多步数据分析、可视化引擎、PPT 引擎、契约、新数据题、新绘图题、新 PPT 题、真实渲染/色彩/字形预检，以及模型对照基准框架。
 - 9 个主脚本自检：`analyze`、`clean_data`、`statcheck`、`figtool`、`style_registry`、`labelcheck`、`export_artwork`、`slidetool`、`verify_contract`。
 - 3 个全局检查：10 个官方 ID 与提交资源合规、文档参数与实际 CLI 一致、10 题隔离端到端 Harness。
 
 `tests/harness_smoke.py` 为每题建立独立临时 `input/`、`app/work`、`app/output` 和 `skills/weekly-skill`，真实执行契约初始化、题目主 CLI、bundle 和契约验证；也可单独运行 `python -B tests/harness_smoke.py`。PPT 在 Harness 中不调用外部渲染器，因此按设计保持 `partial`，不会伪造视觉完成。
 
+`tests/model_benchmark.py` 支持用户显式提供基础 Agent 与 Skill Agent 命令，按条件隔离运行 1–3 次并用参考字段或外部 scorer 计分。`python -B tests/model_benchmark.py --help` 查看 schema。当前仅通过 mock/framework_fixture 验证框架；尚无真实模型命令结果，不声称 baseline 增益。
+
 新增回归重点包括：
 
 - 清洗：0 与缺失区分、禁止源值填补、单位量纲、真实 key 冲突、重复合并、行级 lineage、报告重算一致。
 - 统计：Welch/Student/配对检验、ANOVA、Mann–Whitney、效应量与区间、零方差、缺失排除和 Holm 重算。
-- G01/G04：除路径、数量和精确标签外，实测 SVG XML/DOM、方向、可编辑元素、保留 id/文本/样式，位图目标蒙版外像素差分、SVG 非目标 DOM 差分和标签框重叠。
+- G01/G04：实测 SVG XML/DOM、可见文字、保留 id 几何、系列字体/颜色/线宽与资产哈希；G04 支持 `target_element_map` 从真实 DOM 核对文字及 `data-bbox` 标签框，位图蒙版外像素差分不可被观察声明覆盖。
 - S06：真实 TIFF/PDF/EPS 导出与实测，PDF 首页真实渲染、空白图拒绝、RGB/CMYK 内容流检测、字体 cmap 字形覆盖及工具缺失时的诚实失败。
-- PPT：证据定位、重复/缺失来源、备注复读、版本元数据、页数上限、布局和图片几何、渲染失败退出码。
+- PPT：原生 chart 的 externalData、sheet/range、缓存点数及 workbook 逐格一致性；真实渲染后生成联系表并检查空白页、边缘墨迹和陈旧渲染。
 
 全部测试均为合成输入。测试通过不代表正式案例科学结论、图像视觉质量或平台对照得分。G01/G04 的实际生图、PPT 的外部渲染和 S06 的外部印前软件兼容性必须在有相应工具的环境中另行验收。
 
@@ -110,7 +112,7 @@ python -B tests/run_all_tests.py --slides-python "D:\path\to\python.exe"
 
 `tests/validate_submissions.py` 固定校验上述 10 个 ID，缺失或出现额外目录都会失败。当前结果：
 
-- **10/10 包通过，85 个文本文件，总计约 965 KiB**。
+- **10/10 包通过，85 个文本文件，总计约 1132 KiB**。
 - 单包 8–9 个文件；单文件低于 500 KB、单包低于 2 MB。
 - 无二进制、符号链接、缓存、占位符或疑似凭据。
 - `SKILL.md` frontmatter、`README.md`、`SUBMISSION.md`、最小示例和必需主脚本齐全。

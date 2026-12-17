@@ -10,21 +10,29 @@ Commands
   render  --pptx deck.pptx --outdir previews [--dpi 110]
   --self-test
 
-Requires python-pptx. Rendering (PDF/PNG previews) needs LibreOffice (soffice) + pdftoppm;
-if unavailable the tool reports it honestly instead of pretending a preview exists.
+Requires python-pptx. Native chart/workbook comparison also needs openpyxl. Rendering
+(PDF/PNG previews) needs LibreOffice (soffice) + pdftoppm; contact-sheet generation needs
+Pillow. If any optional step is unavailable, the tool reports failed/partial/unexecuted
+honestly instead of pretending that the step passed.
 """
 from __future__ import annotations
 
 import argparse
+import datetime as _datetime
 import hashlib
+import io
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
+import zipfile
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -482,6 +490,502 @@ def _layout_risks(slide, prs):
     return risks
 
 
+# ----------------------------------------------------------------------------- native chart audit
+_C_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_A1_CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?([1-9][0-9]*)$")
+
+
+def _openpyxl_module():
+    try:
+        import openpyxl  # type: ignore
+        return openpyxl
+    except Exception:
+        return None
+
+
+def _a1_position(cell):
+    match = _A1_CELL_RE.match(cell or "")
+    if not match:
+        raise ValueError("invalid A1 cell reference %r" % cell)
+    letters, row_text = match.groups()
+    col = 0
+    for char in letters.upper():
+        col = col * 26 + ord(char) - ord("A") + 1
+    row = int(row_text)
+    if row > 1048576 or col > 16384:
+        raise ValueError("cell reference %r exceeds Excel sheet bounds" % cell)
+    return row, col
+
+
+def _a1_column_name(col):
+    chars = []
+    while col:
+        col, rem = divmod(col - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
+
+
+def _parse_chart_formula(formula):
+    """Return an embedded-workbook A1 reference; named/external ranges are rejected."""
+    text = (formula or "").strip()
+    if text.startswith("="):
+        text = text[1:].strip()
+    match = re.match(r"^(?:'((?:[^']|'')+)'|([^'!]+))!(.+)$", text)
+    if not match:
+        raise ValueError("formula must contain a sheet and A1 cell/range: %r" % formula)
+    quoted, plain, ref = match.groups()
+    sheet = quoted.replace("''", "'") if quoted is not None else plain
+    if not sheet or sheet != sheet.strip() or re.search(r"[\\/\[\]*?:]", sheet):
+        raise ValueError("invalid or external workbook sheet name in %r" % formula)
+    if "!" in ref or "[" in ref or "]" in ref:
+        raise ValueError("external or multi-sheet references are not supported: %r" % formula)
+    pieces = ref.split(":")
+    if len(pieces) > 2 or not all(pieces):
+        raise ValueError("invalid A1 range in %r" % formula)
+    start = _a1_position(pieces[0])
+    end = _a1_position(pieces[-1])
+    if end[0] < start[0] or end[1] < start[1]:
+        raise ValueError("reversed A1 range in %r" % formula)
+    return {"sheet": sheet, "range": ref, "bounds": (start[0], start[1], end[0], end[1])}
+
+
+def _range_addresses(bounds):
+    min_row, min_col, max_row, max_col = bounds
+    return ["%s%d" % (_a1_column_name(col), row)
+            for row in range(min_row, max_row + 1)
+            for col in range(min_col, max_col + 1)]
+
+
+def _chart_cache(cache, cache_kind):
+    if cache is None:
+        raise ValueError("formula reference has no c:%sCache" % cache_kind)
+    pt_count = cache.find("c:ptCount", {"c": _C_NS})
+    if pt_count is None or pt_count.get("val") is None:
+        raise ValueError("c:%sCache has no c:ptCount" % cache_kind)
+    try:
+        declared = int(pt_count.get("val"))
+    except (TypeError, ValueError):
+        raise ValueError("c:%sCache has a non-integer c:ptCount" % cache_kind)
+    if declared < 0:
+        raise ValueError("c:%sCache has a negative c:ptCount" % cache_kind)
+    points = {}
+    for point in cache.findall("c:pt", {"c": _C_NS}):
+        try:
+            idx = int(point.get("idx", ""))
+        except ValueError:
+            raise ValueError("c:%sCache contains a non-integer point index" % cache_kind)
+        if idx < 0 or idx in points:
+            raise ValueError("c:%sCache contains a negative or duplicate point index" % cache_kind)
+        value = point.find("c:v", {"c": _C_NS})
+        points[idx] = "" if value is None or value.text is None else value.text
+    if len(points) != declared or sorted(points) != list(range(declared)):
+        raise ValueError("cache point count mismatch: ptCount=%d, actual=%d, indexes=%s" %
+                         (declared, len(points), sorted(points)))
+    return declared, [points[i] for i in range(declared)]
+
+
+def _workbook_comparison_value(value, cache_kind, workbook, openpyxl):
+    if cache_kind == "str":
+        if value is None:
+            return ""
+        if isinstance(value, (_datetime.datetime, _datetime.date, _datetime.time)):
+            return value.isoformat()
+        if isinstance(value, _datetime.timedelta):
+            return str(value)
+        return str(value)
+    if value is None:
+        return None
+    if isinstance(value, (_datetime.datetime, _datetime.date, _datetime.time, _datetime.timedelta)):
+        return float(openpyxl.utils.datetime.to_excel(value, workbook.epoch))
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("workbook value %r is not numeric or an interpretable Excel date" % (value,))
+    return float(value)
+
+
+def _cached_comparison_value(raw, cache_kind):
+    if cache_kind == "str":
+        return raw
+    if raw == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("numeric cache value %r is not a number" % raw)
+    if not math.isfinite(value):
+        raise ValueError("numeric cache value %r is not finite" % raw)
+    return value
+
+
+def _values_match(left, right, cache_kind):
+    if cache_kind == "str":
+        return left == right
+    if left is None or right is None:
+        return left is None and right is None
+    return math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-9)
+
+
+def _json_scalar(value):
+    if isinstance(value, (_datetime.datetime, _datetime.date, _datetime.time)):
+        return value.isoformat()
+    if isinstance(value, _datetime.timedelta):
+        return value.total_seconds()
+    return value
+
+
+def native_chart_checks(pptx_path):
+    """Audit native chart formulas/caches and compare them with embedded workbooks."""
+    result = {"status": "informational", "chart_count": 0, "series_count": 0,
+              "openpyxl_available": None, "workbook_comparison": "not_applicable",
+              "errors": [], "charts": [],
+              "message": "No native chart parts; chart verification is informational and not applicable."}
+
+    def add_error(chart, message):
+        text = "%s: %s" % (chart["part"], message)
+        chart["errors"].append(message)
+        result["errors"].append(text)
+
+    try:
+        package = zipfile.ZipFile(pptx_path, "r")
+    except Exception as exc:
+        result.update(status="fail", openpyxl_available=_openpyxl_module() is not None,
+                      workbook_comparison="unexecuted", message="Could not open PPTX ZIP package.")
+        result["errors"].append("could not open PPTX ZIP package: %s" % exc)
+        return result
+    with package:
+        members = set(package.namelist())
+        chart_names = sorted(name for name in members
+                             if re.match(r"^ppt/charts/chart[^/]*\.xml$", name))
+        result["chart_count"] = len(chart_names)
+        if not chart_names:
+            return result
+        openpyxl = _openpyxl_module()
+        result["openpyxl_available"] = openpyxl is not None
+        result["workbook_comparison"] = "executed" if openpyxl is not None else "unexecuted"
+        for chart_name in chart_names:
+            chart = {"part": chart_name, "externalData": None, "workbook": None,
+                     "series": [], "errors": []}
+            result["charts"].append(chart)
+            try:
+                root = ET.fromstring(package.read(chart_name))
+            except Exception as exc:
+                add_error(chart, "chart XML is unreadable: %s" % exc)
+                continue
+            series_nodes = root.findall(".//c:ser", {"c": _C_NS})
+            result["series_count"] += len(series_nodes)
+            if not series_nodes:
+                add_error(chart, "native chart has no c:ser series")
+
+            workbook_bytes = None
+            external_nodes = root.findall(".//c:externalData", {"c": _C_NS})
+            if len(external_nodes) != 1:
+                add_error(chart, "expected exactly one c:externalData relationship, found %d" % len(external_nodes))
+            else:
+                rel_id = external_nodes[0].get("{%s}id" % _R_NS)
+                chart["externalData"] = rel_id
+                if not rel_id:
+                    add_error(chart, "c:externalData has no relationship id")
+                else:
+                    rel_name = posixpath.join(posixpath.dirname(chart_name), "_rels",
+                                              posixpath.basename(chart_name) + ".rels")
+                    try:
+                        rel_root = ET.fromstring(package.read(rel_name))
+                        relationships = [rel for rel in rel_root.findall("{%s}Relationship" % _PKG_REL_NS)
+                                         if rel.get("Id") == rel_id]
+                        if len(relationships) != 1:
+                            raise ValueError("relationship %r was not found exactly once" % rel_id)
+                        rel = relationships[0]
+                        if not (rel.get("Type") or "").endswith("/package"):
+                            raise ValueError("externalData relationship type is not an embedded package")
+                        if (rel.get("TargetMode") or "Internal").lower() != "internal":
+                            raise ValueError("externalData target is external, not an embedded workbook")
+                        raw_target = urllib.parse.unquote(rel.get("Target") or "")
+                        if not raw_target or "\\" in raw_target or "?" in raw_target or "#" in raw_target:
+                            raise ValueError("invalid externalData target %r" % rel.get("Target"))
+                        if raw_target.startswith("/"):
+                            target = posixpath.normpath(raw_target.lstrip("/"))
+                        else:
+                            target = posixpath.normpath(posixpath.join(posixpath.dirname(chart_name), raw_target))
+                        chart["workbook"] = target
+                        if not target.startswith("ppt/embeddings/") or target.startswith("../"):
+                            raise ValueError("externalData target %r is not under ppt/embeddings" % target)
+                        if not target.lower().endswith((".xlsx", ".xlsm")):
+                            raise ValueError("externalData target %r is not an XLSX/XLSM workbook" % target)
+                        if target not in members or target.endswith("/"):
+                            raise ValueError("embedded workbook part %r does not exist" % target)
+                        workbook_bytes = package.read(target)
+                        if not workbook_bytes:
+                            raise ValueError("embedded workbook part %r is empty" % target)
+                    except Exception as exc:
+                        add_error(chart, "invalid externalData/workbook relationship: %s" % exc)
+
+            workbook = None
+            formula_workbook = None
+            if openpyxl is not None and workbook_bytes is not None:
+                try:
+                    # Keep cached values and formulas available at the same time.  A formula
+                    # cell whose cached value is None is unverified, not an empty constant.
+                    workbook = openpyxl.load_workbook(io.BytesIO(workbook_bytes), data_only=True, read_only=True)
+                    try:
+                        formula_workbook = openpyxl.load_workbook(io.BytesIO(workbook_bytes), data_only=False, read_only=True)
+                    except Exception:
+                        workbook.close()
+                        workbook = None
+                        raise
+                except Exception as exc:
+                    add_error(chart, "embedded workbook cannot be read by openpyxl in data_only=True/False modes: %s" % exc)
+            for series_index, series in enumerate(series_nodes):
+                series_out = {"index": series_index, "references": [], "errors": []}
+                chart["series"].append(series_out)
+                idx_node = series.find("c:idx", {"c": _C_NS})
+                if idx_node is not None:
+                    series_out["chart_index"] = idx_node.get("val")
+                parent_map = {child: parent for parent in series.iter() for child in parent}
+                formulas = list(series.iter("{%s}f" % _C_NS))
+                if not formulas:
+                    message = "series %d has no c:f workbook reference" % series_index
+                    series_out["errors"].append(message)
+                    add_error(chart, message)
+                for formula_node in formulas:
+                    formula = formula_node.text or ""
+                    reference = {"formula": formula, "comparison_status": "unexecuted", "errors": []}
+                    series_out["references"].append(reference)
+                    parent = parent_map.get(formula_node)
+                    parent_tag = parent.tag.rsplit("}", 1)[-1] if parent is not None else ""
+                    cache_kind = "num" if parent_tag == "numRef" else "str" if parent_tag == "strRef" else None
+                    reference["reference_type"] = parent_tag or None
+                    try:
+                        parsed = _parse_chart_formula(formula)
+                        reference.update(sheet=parsed["sheet"], range=parsed["range"],
+                                         addresses=_range_addresses(parsed["bounds"]))
+                        if cache_kind is None:
+                            raise ValueError("c:f parent must be c:numRef or c:strRef, found %r" % parent_tag)
+                        cache = parent.find("c:%sCache" % cache_kind, {"c": _C_NS})
+                        declared, raw_values = _chart_cache(cache, cache_kind)
+                        reference["cache_type"] = "c:%sCache" % cache_kind
+                        reference["declared_point_count"] = declared
+                        reference["cached_point_count"] = len(raw_values)
+                        reference["cached_values"] = raw_values
+                        if declared != len(reference["addresses"]):
+                            raise ValueError("cache point count %d does not match formula range cell count %d" %
+                                             (declared, len(reference["addresses"])))
+                        cached_values = [_cached_comparison_value(raw, cache_kind) for raw in raw_values]
+                        if workbook is None or formula_workbook is None:
+                            if openpyxl is None:
+                                reference["comparison_status"] = "unexecuted_openpyxl_unavailable"
+                            else:
+                                reference["comparison_status"] = "unexecuted_workbook_unavailable"
+                            continue
+                        if parsed["sheet"] not in workbook.sheetnames or parsed["sheet"] not in formula_workbook.sheetnames:
+                            raise ValueError("workbook sheet %r does not exist" % parsed["sheet"])
+                        sheet = workbook[parsed["sheet"]]
+                        formula_sheet = formula_workbook[parsed["sheet"]]
+                        workbook_raw = [sheet[address].value for address in reference["addresses"]]
+                        formula_cells = [formula_sheet[address] for address in reference["addresses"]]
+                        workbook_values = [_workbook_comparison_value(value, cache_kind, workbook, openpyxl)
+                                           for value in workbook_raw]
+                        comparisons = []
+                        for idx, (cached, raw_actual, actual, formula_cell) in enumerate(
+                                zip(cached_values, workbook_raw, workbook_values, formula_cells)):
+                            is_formula = (getattr(formula_cell, "data_type", None) == "f" or
+                                          isinstance(getattr(formula_cell, "value", None), str) and
+                                          formula_cell.value.startswith("="))
+                            missing_formula_cache = is_formula and raw_actual is None
+                            matches = (False if missing_formula_cache else
+                                       _values_match(cached, actual, cache_kind))
+                            comparison = {"index": idx, "cell": reference["addresses"][idx],
+                                          "cached": _json_scalar(cached), "workbook": _json_scalar(actual),
+                                          "is_formula": is_formula, "match": matches}
+                            if is_formula:
+                                formula_value = formula_cell.value
+                                comparison["workbook_formula"] = (formula_value if isinstance(formula_value, str)
+                                                                  else str(formula_value))
+                            if missing_formula_cache:
+                                comparison["verification_status"] = "unverified_missing_cached_value"
+                            comparisons.append(comparison)
+                        reference["workbook_values"] = [_json_scalar(value) for value in workbook_values]
+                        reference["comparisons"] = comparisons
+                        reference["comparison_status"] = "executed"
+                        unverified = [item for item in comparisons
+                                      if item.get("verification_status") == "unverified_missing_cached_value"]
+                        if unverified:
+                            reference["comparison_status"] = "unverified_formula_cached_value_missing"
+                            raise ValueError("workbook formula cells have no cached data_only values: %s; "
+                                             "an empty chart cache is not a verified match" %
+                                             ", ".join(item["cell"] for item in unverified[:8]))
+                        mismatches = [item for item in comparisons if not item["match"]]
+                        if mismatches:
+                            raise ValueError("cache/workbook value mismatches: %s" %
+                                             "; ".join("%s cached=%r workbook=%r" %
+                                                       (item["cell"], item["cached"], item["workbook"])
+                                                       for item in mismatches[:8]))
+                    except Exception as exc:
+                        reference["comparison_status"] = ("unexecuted_openpyxl_unavailable"
+                                                         if openpyxl is None else reference["comparison_status"])
+                        reference["errors"].append(str(exc))
+                        series_out["errors"].append(str(exc))
+                        add_error(chart, "series %d formula %r: %s" % (series_index, formula, exc))
+            if workbook is not None:
+                workbook.close()
+            if formula_workbook is not None:
+                formula_workbook.close()
+        if result["errors"]:
+            result["status"] = "fail"
+            result["message"] = "Native chart checks failed; see chart/reference errors."
+        elif openpyxl is None:
+            result["status"] = "unexecuted"
+            result["message"] = "Chart structure/cache checks executed, but workbook comparison was unexecuted because openpyxl is unavailable."
+        else:
+            result["status"] = "pass"
+            result["message"] = "Native chart relationships, formulas, cache counts, and workbook values passed."
+    return result
+
+
+def _render_json_candidates(pptx_path, audit_out=None):
+    deck_dir = os.path.dirname(os.path.abspath(pptx_path))
+    candidates = [os.path.join(deck_dir, "previews", "render.json"),
+                  os.path.join(deck_dir, "render.json")]
+    if audit_out:
+        audit_dir = os.path.dirname(os.path.abspath(audit_out))
+        candidates.extend([os.path.join(audit_dir, "previews", "render.json"),
+                           os.path.join(audit_dir, "render.json")])
+    seen, output = set(), []
+    for candidate in candidates:
+        normalized = os.path.normcase(os.path.abspath(candidate))
+        if normalized not in seen:
+            seen.add(normalized)
+            output.append(candidate)
+    return output
+
+
+def _render_source_matches(recorded, pptx_path, render_json_path):
+    if not recorded:
+        return False
+    recorded_path = os.path.abspath(recorded)
+    expected = os.path.normcase(os.path.abspath(pptx_path))
+    if os.path.normcase(recorded_path) == expected:
+        return True
+    relative_to_record = os.path.abspath(os.path.join(os.path.dirname(render_json_path), recorded))
+    return os.path.normcase(relative_to_record) == expected
+
+
+def rendered_image_checks(pptx_path, audit_out=None, expected_pages=None):
+    """Measure rendered pages when a real render.json/PNG set is discoverable."""
+    report = {"status": "unexecuted", "render_json": None, "render_status": None,
+              "pptx_sha256": None, "recorded_pptx_sha256": None, "contact_sheet": None,
+              "pages": [], "errors": [], "warnings": [],
+              "message": "No render.json was found; rendered visual checks were not executed."}
+    render_json_path = next((path for path in _render_json_candidates(pptx_path, audit_out)
+                             if os.path.isfile(path)), None)
+    if render_json_path is None:
+        return report
+    report["render_json"] = render_json_path
+    try:
+        with open(render_json_path, "r", encoding="utf-8") as handle:
+            rendered = json.load(handle)
+    except Exception as exc:
+        report.update(status="fail", message="render.json is unreadable.")
+        report["errors"].append("could not read render.json: %s" % exc)
+        return report
+    if not isinstance(rendered, dict):
+        report.update(status="fail", message="render.json must contain a JSON object.")
+        report["errors"].append(report["message"])
+        return report
+    report["render_status"] = rendered.get("status")
+    if rendered.get("status") != "success":
+        report["errors"].append("render.json status is %r, not 'success'" % rendered.get("status"))
+    if rendered.get("errors"):
+        report["errors"].append("render.json contains recorded errors: %r" % rendered["errors"])
+    try:
+        with open(pptx_path, "rb") as handle:
+            report["pptx_sha256"] = hashlib.sha256(handle.read()).hexdigest()
+    except Exception as exc:
+        report["errors"].append("could not hash PPTX for render.json comparison: %s" % exc)
+    recorded_digest = rendered.get("pptx_sha256")
+    report["recorded_pptx_sha256"] = recorded_digest
+    if not recorded_digest:
+        report["errors"].append("render.json has no pptx_sha256; render identity is unverified")
+    elif (not isinstance(recorded_digest, str) or
+          re.fullmatch(r"[0-9a-fA-F]{64}", recorded_digest) is None):
+        report["errors"].append("render.json pptx_sha256 is not a valid SHA-256 digest")
+    elif report["pptx_sha256"] is not None and report["pptx_sha256"] != recorded_digest.lower():
+        report["errors"].append("PPTX changed after rendering; recorded PNGs are stale (pptx_sha256 mismatch)")
+    contact_recorded = rendered.get("contact_sheet")
+    if not isinstance(contact_recorded, str) or not contact_recorded.strip():
+        report["errors"].append("render.json has no contact_sheet; the render is incomplete")
+    else:
+        contact_path = (contact_recorded if os.path.isabs(contact_recorded) else
+                        os.path.abspath(os.path.join(os.path.dirname(render_json_path), contact_recorded)))
+        report["contact_sheet"] = contact_path
+        if not os.path.isfile(contact_path):
+            report["errors"].append("render.json contact_sheet does not exist: %s" % contact_path)
+    if report["errors"]:
+        report.update(status="fail",
+                      message="render.json is not a complete successful render of the current PPTX.")
+        return report
+    if not _render_source_matches(rendered.get("pptx_abs") or rendered.get("pptx"),
+                                  pptx_path, render_json_path):
+        report["message"] = "render.json belongs to a different PPTX; its pages were not used."
+        report["warnings"].append(report["message"])
+        return report
+    pngs = rendered.get("pngs") or []
+    resolved = []
+    for path in pngs:
+        resolved.append(path if os.path.isabs(path) else
+                        os.path.abspath(os.path.join(os.path.dirname(render_json_path), path)))
+    if not resolved:
+        report.update(status="fail", message="render.json contains no page PNGs; rendering is not a visual pass.")
+        report["errors"].append(report["message"])
+        return report
+    try:
+        from PIL import Image, ImageChops
+    except Exception as exc:
+        report.update(status="unexecuted", message="Pillow is unavailable; PNG metrics were not executed.")
+        report["errors"].append("Pillow is unavailable for rendered PNG metrics: %s" % exc)
+        return report
+    for page_number, path in enumerate(resolved, 1):
+        page = {"page": page_number, "path": path, "blank_page": None,
+                "edge_ink": None, "ink_ratio": None, "edge_ink_ratio": None}
+        report["pages"].append(page)
+        try:
+            with Image.open(path) as source:
+                image = source.convert("RGB")
+                page["width"], page["height"] = image.size
+                if not image.width or not image.height:
+                    raise ValueError("PNG has zero width or height")
+                corner = image.getpixel((0, 0))
+                difference = ImageChops.difference(image, Image.new("RGB", image.size, corner)).convert("L")
+                mask = difference.point(lambda value: 255 if value > 12 else 0)
+                ink_ratio = mask.histogram()[255] / float(image.width * image.height)
+                border = max(1, min(image.width, image.height) // 200)
+                strips = [mask.crop((0, 0, image.width, border)),
+                          mask.crop((0, image.height - border, image.width, image.height)),
+                          mask.crop((0, border, border, image.height - border)),
+                          mask.crop((image.width - border, border, image.width, image.height - border))]
+                edge_count = sum(strip.histogram()[255] for strip in strips)
+                edge_total = sum(strip.width * strip.height for strip in strips)
+                edge_ratio = edge_count / float(edge_total) if edge_total else 0.0
+                page.update(ink_ratio=round(ink_ratio, 6), edge_ink_ratio=round(edge_ratio, 6),
+                            blank_page=ink_ratio < 0.0001, edge_ink=edge_ratio > 0.02)
+                if page["blank_page"]:
+                    report["errors"].append("rendered page %d is blank relative to its corner background" % page_number)
+                if page["edge_ink"]:
+                    report["warnings"].append("rendered page %d has ink at the outer edge; inspect possible clipping" % page_number)
+        except Exception as exc:
+            report["errors"].append("rendered page %d PNG cannot be measured: %s" % (page_number, exc))
+    if expected_pages is not None and len(resolved) != expected_pages:
+        report["warnings"].append("rendered PNG count %d differs from PPTX slide count %d (hidden slides may affect export)" %
+                                  (len(resolved), expected_pages))
+    if report["errors"]:
+        report["status"] = "fail"
+        report["message"] = "Rendered PNG checks failed or were incomplete."
+    else:
+        report["status"] = "pass"
+        report["message"] = "Rendered PNG blank-page and edge-ink heuristics executed; manual visual review is still required."
+    return report
+
+
 def audit_deck(pptx_path, plan, audit_out=None):
     Presentation, _, _, _, _ = _pptx()
     prs = Presentation(pptx_path)
@@ -595,8 +1099,17 @@ def audit_deck(pptx_path, plan, audit_out=None):
     stats = {"visible_slides": len(visible), "backup_slides": len(backup), "pace_slides_per_min": pace,
              "notes_duplicate_slides": notes_dup, "slides_without_evidence": evidence_missing,
              "layout_risk_slides": layout_risk_slides, "per_slide": per_slide}
-    report = {"ok": not errors, "errors": errors, "warnings": warnings, "stats": stats,
-              "layout_check": "static heuristic only; rendered visual inspection is still required"}
+    native_charts = native_chart_checks(pptx_path)
+    if native_charts["errors"]:
+        errors.extend(native_charts["errors"])
+    rendered = rendered_image_checks(pptx_path, audit_out=audit_out, expected_pages=len(all_slides))
+    errors.extend(rendered["errors"])
+    warnings.extend(rendered["warnings"])
+    native_complete = native_charts["status"] in ("pass", "informational")
+    report = {"ok": not errors and native_complete, "errors": errors, "warnings": warnings, "stats": stats,
+              "native_chart_checks": native_charts, "rendered_image_checks": rendered,
+              "layout_check": "static heuristic plus optional PNG metrics; manual rendered visual inspection is still required",
+              "visual_review_passed": False}
     if audit_out:
         vk.write_json(audit_out, report)
     return report
@@ -623,17 +1136,105 @@ def _find_soffice():
     return None
 
 
+def create_contact_sheet(png_paths, output_path, max_thumb_width=320, max_thumb_height=180):
+    """Create a numbered contact sheet from real PNGs without changing their aspect ratios."""
+    if not png_paths:
+        raise ValueError("cannot create a contact sheet without page PNGs")
+    try:
+        from PIL import Image, ImageDraw
+    except Exception as exc:
+        raise RuntimeError("Pillow is required to create contact_sheet.png: %s" % exc) from exc
+    count = len(png_paths)
+    columns = min(4, max(1, int(math.ceil(math.sqrt(count)))))
+    rows = int(math.ceil(count / float(columns)))
+    label_height = 30
+    cell_width, cell_height = max_thumb_width, max_thumb_height + label_height
+    sheet = Image.new("RGB", (columns * cell_width, rows * cell_height), "white")
+    draw = ImageDraw.Draw(sheet)
+    thumbnails = []
+    for index, path in enumerate(png_paths):
+        with Image.open(path) as source:
+            source_width, source_height = source.size
+            if source_width <= 0 or source_height <= 0:
+                raise ValueError("page PNG has invalid dimensions: %s" % path)
+            thumb = source.convert("RGB")
+            thumb.thumbnail((max_thumb_width, max_thumb_height))
+            thumb_width, thumb_height = thumb.size
+            row, col = divmod(index, columns)
+            cell_x, cell_y = col * cell_width, row * cell_height
+            x = cell_x + (cell_width - thumb_width) // 2
+            y = cell_y + label_height + (max_thumb_height - thumb_height) // 2
+            sheet.paste(thumb, (x, y))
+            draw.text((cell_x + 8, cell_y + 8), "Page %d" % (index + 1), fill="black")
+            thumbnails.append({"page": index + 1, "source": path,
+                               "source_width": source_width, "source_height": source_height,
+                               "thumbnail_width": thumb_width, "thumbnail_height": thumb_height,
+                               "x": x, "y": y})
+    output_path = os.path.abspath(output_path)
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    sheet.save(output_path, format="PNG")
+    return {"path": output_path, "width": sheet.width, "height": sheet.height,
+            "columns": columns, "rows": rows, "thumbnail_count": count,
+            "thumbnails": thumbnails}
+
+
+def _natural_png_key(path):
+    return [(0, int(piece)) if piece.isdigit() else (1, piece.lower())
+            for piece in re.split(r"(\d+)", os.path.basename(path))]
+
+
+def _finalize_render(res, out_dir):
+    if not res.get("pptx_sha256"):
+        res["errors"].append("PPTX SHA-256 is unavailable; render identity cannot be verified")
+    if res["pngs"]:
+        res["pngs"] = sorted(res["pngs"], key=_natural_png_key)
+        try:
+            info = create_contact_sheet(res["pngs"], os.path.join(out_dir, "contact_sheet.png"))
+            res["contact_sheet"] = info["path"]
+            res["contact_sheet_info"] = info
+        except Exception as exc:
+            res["errors"].append("contact sheet not generated: %s" % exc)
+    if res.get("pdf") and res.get("pngs") and res.get("contact_sheet") and not res["errors"]:
+        res["status"] = "success"
+    elif res.get("pdf") or res.get("pngs"):
+        res["status"] = "partial"
+    else:
+        res["status"] = "failed"
+    render_json = os.path.abspath(os.path.join(out_dir, "render.json"))
+    res["render_json"] = render_json
+    try:
+        vk.write_json(render_json, res)
+    except Exception as exc:
+        res["errors"].append("could not write render.json: %s" % exc)
+        res["status"] = "partial" if res.get("pdf") or res.get("pngs") else "failed"
+    return res
+
+
 def render_deck(pptx_path, out_dir, dpi=110):
     os.makedirs(out_dir, exist_ok=True)
     soffice = _find_soffice()
-    res = {"pptx": pptx_path, "outdir": out_dir, "pdf": None, "pngs": [], "tool": None, "errors": []}
+    try:
+        with open(pptx_path, "rb") as handle:
+            pptx_sha256 = hashlib.sha256(handle.read()).hexdigest()
+    except Exception:
+        pptx_sha256 = None
+    res = {"pptx": pptx_path, "pptx_abs": os.path.abspath(pptx_path), "pptx_sha256": pptx_sha256,
+           "outdir": out_dir, "pdf": None, "pngs": [], "tool": None,
+           "contact_sheet": None, "contact_sheet_info": None, "render_json": None,
+           "status": "failed", "errors": []}
     if not soffice:
         res["errors"].append("LibreOffice/soffice not found; cannot render PDF/PNG previews")
-        return res
+        return _finalize_render(res, out_dir)
+    pdf = os.path.join(out_dir, os.path.splitext(os.path.basename(pptx_path))[0] + ".pdf")
+    stale_outputs = [pdf, os.path.join(out_dir, "contact_sheet.png")]
+    stale_outputs.extend(os.path.join(out_dir, name) for name in os.listdir(out_dir)
+                         if name.startswith("slide") and name.endswith(".png"))
     try:
+        for stale in stale_outputs:
+            if os.path.isfile(stale):
+                os.remove(stale)
         subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", out_dir, pptx_path],
                        check=True, capture_output=True, timeout=240)
-        pdf = os.path.join(out_dir, os.path.splitext(os.path.basename(pptx_path))[0] + ".pdf")
         if os.path.exists(pdf):
             res["pdf"] = pdf
             res["tool"] = "soffice"
@@ -642,21 +1243,23 @@ def render_deck(pptx_path, out_dir, dpi=110):
                 prefix = os.path.join(out_dir, "slide")
                 subprocess.run([pdftoppm, "-png", "-r", str(dpi), pdf, prefix], check=True,
                                capture_output=True, timeout=240)
-                res["pngs"] = sorted(os.path.join(out_dir, f) for f in os.listdir(out_dir)
-                                     if f.startswith("slide") and f.endswith(".png"))
+                res["pngs"] = [os.path.join(out_dir, f) for f in os.listdir(out_dir)
+                               if f.startswith("slide") and f.endswith(".png")]
+                if not res["pngs"]:
+                    res["errors"].append("pdftoppm did not produce page PNGs")
             else:
                 res["errors"].append("pdftoppm not found; PDF only")
         else:
             res["errors"].append("soffice did not produce a PDF")
     except Exception as e:
         res["errors"].append("render failed: %s" % e)
-    return res
+    return _finalize_render(res, out_dir)
 
 
 def cmd_render(args):
     res = render_deck(args.pptx, args.outdir, dpi=args.dpi)
     print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0 if res.get("pdf") and res.get("pngs") and not res.get("errors") else 2
+    return 0 if res.get("status") == "success" else 2
 
 
 # ----------------------------------------------------------------------------- self-test
@@ -788,6 +1391,38 @@ def _self_test():
     assert "planned bullet is not visible" in bad_text, bad
     assert "may overflow vertically" in bad_text, bad
     assert "讲稿" in _tokens("讲稿")  # Chinese bigrams, not one sentence-sized token
+
+    # Native charts are checked against their real embedded workbook, not just their XML shape.
+    from pptx.chart.data import ChartData  # type: ignore
+    from pptx.enum.chart import XL_CHART_TYPE  # type: ignore
+    chart_prs = Presentation()
+    chart_slide = chart_prs.slides.add_slide(_pick_layout(chart_prs, "Title and Content"))
+    chart_slide.shapes.title.text = "Native chart self-test"
+    chart_data = ChartData()
+    chart_data.categories = ["A", "B"]
+    chart_data.add_series("Series 1", (1.5, 2.5))
+    chart_slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1.8),
+                                 Inches(9), Inches(4.5), chart_data)
+    chart_slide.notes_slide.notes_text_frame.text = "Explain the two synthetic values and the workbook binding."
+    chart_path = os.path.join(tmp, "native_chart.pptx")
+    chart_prs.save(chart_path)
+    chart_plan = {"meta": {"title": "Chart", "audience": "test", "duration_min": 2, "slide_count": 1},
+                  "slides": [{"type": "content", "layout": "Title and Content", "title": "Native chart self-test",
+                              "bullets": [], "claim": "Synthetic values", "evidence": [],
+                              "notes": "Explain the two synthetic values and the workbook binding."}], "qa": []}
+    chart_report = audit_deck(chart_path, chart_plan)
+    if _openpyxl_module() is None:
+        assert chart_report["native_chart_checks"]["status"] == "unexecuted", chart_report["native_chart_checks"]
+        assert not chart_report["ok"]
+    else:
+        assert chart_report["ok"], chart_report
+        assert chart_report["native_chart_checks"]["status"] == "pass", chart_report["native_chart_checks"]
+
+    # Contact-sheet generation is tested locally with real PNGs and does not need LibreOffice.
+    contact = create_contact_sheet([png, other_png], os.path.join(tmp, "contact_sheet_test.png"))
+    assert contact["thumbnail_count"] == 2 and os.path.isfile(contact["path"]), contact
+    with Image.open(contact["path"]) as contact_image:
+        assert contact_image.size == (contact["width"], contact["height"])
 
     # On hosts without LibreOffice, rendering must produce no fabricated PDF/PNG.
     if _find_soffice() is None:

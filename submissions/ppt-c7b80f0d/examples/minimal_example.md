@@ -66,7 +66,14 @@ python -B /skills/weekly-skill/scripts/slidetool.py audit \
   --pptx /app/output/deck.pptx --plan /app/work/plan.json --out /app/output/audit.json
 python -B /skills/weekly-skill/scripts/slidetool.py render \
   --pptx /app/output/deck.pptx --outdir /app/output/previews --dpi 110
+# 可选但推荐：渲染后重跑，以纳入真实 PNG 指标
+python -B /skills/weekly-skill/scripts/slidetool.py audit \
+  --pptx /app/output/deck.pptx --plan /app/work/plan.json --out /app/output/audit.json
 ```
+
+`render.json` 记录真实 `status`、逐页 PNG、`contact_sheet.png` 及源图/缩略图/接触表尺寸。只有 PDF、PNG、接触表均生成才是 `success`；无渲染器为 `failed`，PDF-only 或 Pillow/接触表失败为 `partial`。最终 audit 的 `rendered_image_checks` 可包含 `blank_page` 和 `edge_ink`；未渲染则明确 `unexecuted`，不能据此声称视觉通过。
+
+若将结果页改成原生 chart，`native_chart_checks` 还会逐系列比较 chart 缓存和嵌入 workbook：有效文件为 `pass`，单独篡改缓存或 workbook 为 `fail`，缺 openpyxl 为 `unexecuted`。本例若只有图片而无原生 chart，则该项为 `informational`，不因此失败。
 
 `evidence_map.json` 的关键形状如下（省略完整 checks）：
 

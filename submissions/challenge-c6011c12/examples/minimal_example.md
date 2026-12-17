@@ -44,7 +44,7 @@ Agent 将该注册表、同一 `reference.svg` 和 `assets/object.svg` 传给环
 }
 ```
 
-此 `asset_to_stage.json` 是 Agent 对真实工作的记录，不能由静态验证器代写。
+此 `asset_to_stage.json` 是 Agent 对真实工作的记录，不能由静态验证器代写。每张图按“r01 生成/编辑 → 真实渲染并查看 → 按失败元素局部修复 → 重新渲染和复检”保留轮次；修复提示必须带真实失败检查和目标 id，不能只写提示却不调用工具。只有最终通过轮次才复制到输出目录。
 
 ## 3. 校验与 bundle
 
@@ -58,5 +58,7 @@ python /skills/weekly-skill/scripts/finalize_result.py --case /input/case.json \
 python /skills/weekly-skill/scripts/verify_contract.py --case /input/case.json \
   --result /app/output/result.json --out-dir /app/output
 ```
+
+`style_validation.json` 的 `series_metrics.svgs` 可核对每图 SVG SHA-256、可见字体/颜色/线宽、源/输出可见文字数及保留 id 几何差数；`assets.missing` 必须为空，`hash_reuse` 用于追踪复用。显隐和字体继承按 CSS 优先级解析，同节点 inline style 的 `display/visibility/opacity/font-size/font-family` 优先于 presentation attribute，不能用属性覆盖反向制造误判。跨图颜色集合不同只是信息，多图 `enforce_svg_style:true` 时则每图可见文字都必须实际声明全局字体。
 
 `results_bundle.json` 的 `results` 填真实 `figures` 和 `validation`，`sources` 指向真实 `/input` 文件，`artifacts` 列出真实 SVG、PNG、两个配置及审计 JSON，`uncertainty` 记录未完成的视觉/工具检查，`overrides` 仅映射实际 `output_contract` 字段。最终 `result.json` 由组装器保留完整契约；示例未提供任何伪造数值或平台效果。

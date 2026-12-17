@@ -10,4 +10,4 @@
 
 ## 好效果
 
-本地 `python -B export_artwork.py --self-test` 已用动态合成 `make_figure()` 真实通过 TIFF、PDF、EPS，并验证失败配置仍写 preflight。`python -B tests/audit_buct_figures.py` 现共 14 项测试；另增 `python -B tests/audit_export_render.py` 7 项，覆盖 pdftoppm 真实首页渲染、空白图拒绝、PDF RGB 实测、字体流/文本字符串颜色误报排除、无转换器时 CMYK 失败、缺渲染器且 `require_render` 失败、普通 `ax.text()` 缺中文字形及旧 CLI 回归。本机这 7 项均实际执行、无 skip。仍未调用 LibreOffice 或 Acrobat，未做正式图稿视觉/期刊验收，未预填平台对照分数。
+本地 `python -B export_artwork.py --self-test` 已用动态合成 `make_figure()` 真实通过 TIFF、PDF、EPS，并验证失败配置仍写 preflight。`python -B tests/audit_buct_figures.py` 现共 22 项测试；另增 `python -B tests/audit_export_render.py` 7 项，覆盖 pdftoppm 真实首页渲染、空白图拒绝、PDF RGB 实测、字体流/文本字符串颜色误报排除、无转换器时 CMYK 失败、缺渲染器且 `require_render` 失败、普通 `ax.text()` 缺中文字形及旧 CLI 回归。本机这 7 项均实际执行、无 skip。仍未调用 LibreOffice 或 Acrobat，未做正式图稿视觉/期刊验收，未预填平台对照分数。

@@ -67,7 +67,14 @@ python -B /skills/weekly-skill/scripts/slidetool.py audit \
   --pptx /app/output/deck.pptx --plan /app/work/plan.json --out /app/output/audit.json
 python -B /skills/weekly-skill/scripts/slidetool.py render \
   --pptx /app/output/deck.pptx --outdir /app/output/previews --dpi 110
+# 渲染后重跑，以记录对应 PNG 的 blank_page/edge_ink：
+python -B /skills/weekly-skill/scripts/slidetool.py audit \
+  --pptx /app/output/deck.pptx --plan /app/work/plan.json --out /app/output/audit.json
 ```
+
+`/app/output/previews/render.json` 应记录真实 `status`、PDF/PNG、`contact_sheet.png` 以及源图、缩略图和接触表宽高；接触表页码对应导出页序，缩略图不拉伸。PDF+PNG+接触表齐全才是 `success`，PDF-only 或 Pillow 失败为 `partial`，无 soffice/pdftoppm 为 `failed`。没有渲染记录时 audit 的图像检查是 `unexecuted`，不能写成视觉通过。
+
+如果结果页使用原生 chart 而非图片，`native_chart_checks.status=pass` 还要求每个 series 的公式/缓存与内嵌 workbook 逐值一致；只改缓存或 workbook 会失败，缺 openpyxl 为 `unexecuted`。本例使用 Fig.3 图片且无原生 chart 时为 `informational`。
 
 ## 批量格式记录与视觉验收
 

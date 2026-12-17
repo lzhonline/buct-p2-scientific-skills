@@ -88,7 +88,15 @@ python -B /skills/weekly-skill/scripts/slidetool.py audit \
   --pptx /app/work/versions/v1/after.pptx --plan /app/work/versions/v1/plan.json \
   --out /app/work/versions/v1/audit.json
 python -B /skills/weekly-skill/scripts/slidetool.py render \
-  --pptx /app/work/versions/v1/after.pptx --outdir /app/work/versions/v1/previews
+  --pptx /app/work/versions/v1/after.pptx --outdir /app/work/versions/v1/previews --dpi 110
+# 将 render.json 对应的 PNG 指标写入最终 audit：
+python -B /skills/weekly-skill/scripts/slidetool.py audit \
+  --pptx /app/work/versions/v1/after.pptx --plan /app/work/versions/v1/plan.json \
+  --out /app/work/versions/v1/audit.json
 ```
+
+本例有效 chart 应在 `audit.json.native_chart_checks` 中显示 `status=pass`、`workbook_comparison=executed`，且每个 series 引用的 comparisons 全为 true。把缓存 B2 或 workbook B2 单独改为其他值后必须失败；缺 openpyxl 时是 `unexecuted` 而非通过。没有原生 chart 的 deck 为 `informational`。
+
+渲染目录应含 `contact_sheet.png` 和 `render.json`，后者记录逐页 PNG、页码缩略图及源图/接触表真实尺寸。缺 LibreOffice/pdftoppm 为 `failed`，只有 PDF 或 Pillow/接触表失败为 `partial`，均不能用静态 audit 掩饰。最终 audit 会检查对应 PNG 的 `blank_page` 和 `edge_ink`；找不到渲染记录时为 `unexecuted`，仍需人工视觉复核。
 
 无法更新内嵌 workbook、缓存或渲染时，结果标 `partial` 并列出剩余事项；不能用 evidence_map 的 `all_pass` 填补这些未完成验证。

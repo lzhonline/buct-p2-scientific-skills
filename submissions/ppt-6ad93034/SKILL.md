@@ -65,6 +65,8 @@ python /skills/weekly-skill/scripts/slidetool.py adapt --start /app/work/version
 
 只改缓存、只改嵌入工作簿或只放一张新截图都不是完整的数据绑定更新。无法编辑原生图表时可明确降级为图片，但必须记录可编辑性损失并标 `partial`，不能隐瞒。
 
+`slidetool audit` 的 `native_chart_checks` 会逐个 chart/series 输出 `c:f` 的 sheet/range、缓存值和逐单元格 comparison。externalData 必须是内部 package 关系并解析到真实 `ppt/embeddings/*.xlsx|xlsm`；公式必须是有效 A1 引用，缓存 `ptCount`、实际点数和 range 单元格数必须一致。openpyxl 负责比较数值/字符串，日期按 Excel epoch 转换；缓存或 workbook 任一方被篡改都会失败。若未安装 openpyxl，结构和缓存检查仍执行，但 workbook comparison 标 `unexecuted`，audit 返回非零；无原生图表仅为 `informational`。
+
 ### 4. 生成逐轮 diff 与回退点
 
 每轮保存：
@@ -92,7 +94,13 @@ python /skills/weekly-skill/scripts/slidetool.py audit \
   --out /app/work/versions/vN/audit.json --root /input
 python /skills/weekly-skill/scripts/slidetool.py render \
   --pptx /app/work/versions/vN/after.pptx --outdir /app/work/versions/vN/previews --dpi 110
+# render 后再 audit，可把对应 render.json/PNG 指标纳入报告：
+python /skills/weekly-skill/scripts/slidetool.py audit \
+  --pptx /app/work/versions/vN/after.pptx --plan /app/work/versions/vN/plan.json \
+  --out /app/work/versions/vN/audit.json --root /input
 ```
+
+渲染成功产物包含逐页 PNG、带页码和等比缩略图的 `contact_sheet.png` 以及记录真实尺寸/状态/错误的 `render.json`。只有三者齐全才是 `success`；PDF-only 或 Pillow/接触表失败为 `partial`，无 LibreOffice/pdftoppm 为 `failed`。audit 对可获得的对应 PNG 记录 `blank_page`、`edge_ink` 和 ink ratio；空白页失败，边缘墨迹需人工复核。没有渲染记录时是 `rendered_image_checks.status=unexecuted`，不是视觉通过。
 
 最终轮通过后才复制为 `/app/output/deck.pptx` 和对应报告。渲染不可用、图表缓存无法核验、局部编辑工具不支持某对象时均如实记录；静态 audit 通过不等于视觉验收或数据绑定已证实。
 

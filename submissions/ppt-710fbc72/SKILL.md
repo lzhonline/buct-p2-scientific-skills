@@ -69,6 +69,8 @@ python /skills/weekly-skill/scripts/slidetool.py adapt \
 
 `slidetool audit` 提供计划漂移、文本边界/行高的静态估算和图片哈希检查；它不是完整 PowerPoint 排版引擎，也不能自动证明所有继承关系正确。需结合 inspect、OOXML/对象模型核对和导出预览。
 
+若保留或新增原生 chart，`native_chart_checks` 会验证每个系列的 sheet/range、缓存点数及 externalData → `ppt/embeddings` workbook 关系，并用 openpyxl 逐项比较缓存数值/字符串与 workbook（日期按 Excel epoch 解释）。缓存或 workbook 任一篡改均失败；缺 openpyxl 为 `unexecuted`，不能标绑定通过；无原生 chart 是 `informational`。图例、轴、字体和配色仍需渲染复核。
+
 ## 5. 审计、真实导出与视觉验收
 
 ```bash
@@ -76,9 +78,14 @@ python /skills/weekly-skill/scripts/slidetool.py audit \
   --pptx /app/output/deck.pptx --plan /app/work/plan.json --out /app/output/audit.json --root /input
 python /skills/weekly-skill/scripts/slidetool.py render \
   --pptx /app/output/deck.pptx --outdir /app/output/previews --dpi 110
+# render 后重跑 audit，以读取对应 render.json/PNG：
+python /skills/weekly-skill/scripts/slidetool.py audit \
+  --pptx /app/output/deck.pptx --plan /app/work/plan.json --out /app/output/audit.json --root /input
 ```
 
 逐页查看导出 PNG/PDF，重点检查：字体缺失或替换、CJK 断行、公式乱码、颜色偏差、图片拉伸、元素遮挡、文本裁切、页脚碰撞和不同 layout 间跳版。发现后修改 plan/格式映射并重新 build/adapt、audit、render。
+
+`contact_sheet.png` 用真实逐页 PNG 生成，含页码、合理列数和等比缩略图；`render.json` 记录源图/缩略图/接触表真实宽高、状态和错误。PDF+PNG+接触表齐全才是 `success`，PDF-only 或 Pillow/接触表失败为 `partial`，无渲染器为 `failed`。最终 audit 的 `blank_page`/`edge_ink` 是辅助启发式，空白页失败、边缘墨迹需人工检查；没有 render.json 时为 `unexecuted`，并非视觉通过。
 
 没有 LibreOffice 或 pdftoppm 时 `render` 返回非零；将状态保留为 `partial`，uncertainty 写明“未完成真实导出视觉验收”。不得生成空白 PNG、把静态检查称作渲染，或声称在 PowerPoint 中验证过。
 

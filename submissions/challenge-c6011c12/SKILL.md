@@ -45,7 +45,37 @@ python /skills/weekly-skill/scripts/style_registry.py init --case /input/case.js
 2. 源为 SVG 时优先局部 DOM/矢量编辑：替换指定素材、palette、font、stroke、icon，不重排非目标节点；保留文本为文本，交付可编辑 SVG，不把整幅栅格图包进 SVG 冒充可编辑。
 3. 按案例要求真实导出 PNG；尺寸、方向与 SVG 一致。可用环境已有渲染器，记录工具、参数和来源；工具不可用时明确失败，不创建空文件充数。
 4. 生成 `/app/output/asset_to_stage.json`，记录每个对象的真实资产路径、stage、required、count 和使用图 id。路径应与注册表一致。
-5. **逐图视觉核对**：并排查看 source、共同 reference、编辑后 SVG 渲染和 PNG；逐项确认科学内容、节点数、连接/箭头、布局方向、对象数量、字体与颜色。记录通过项、遗留差异和修复轮次。生成 SVG 在注册表设置 `preserve_ids`、`preserve_text` 和 `enforce_svg_style:true`，由 `validate` 实测 XML/命名空间、方向、可编辑图形、逐条源文字保留、超画布或整幅位图冒充及指定 DOM/样式约束。保留 id 同时要求标签和几何/布局属性不变；样式检查包括全局字体、渐变 stop-color、paint server 引用和线宽。`node_count` 仍只验证声明，不能从像素证明节点数。
+5. **逐图视觉核对**：并排查看 source、共同 reference、编辑后 SVG 渲染和 PNG；逐项确认科学内容、节点数、连接/箭头、布局方向、对象数量、字体与颜色。记录通过项、遗留差异和修复轮次。生成 SVG 在注册表设置 `preserve_ids`、`preserve_text` 和 `enforce_svg_style:true`，由 `validate` 实测 XML/命名空间、方向、可编辑图形、逐条源文字保留、超画布或整幅位图冒充及指定 DOM/样式约束。保留 id 同时要求标签和几何/布局属性不变；样式检查包括全局字体、渐变 stop-color、paint server 引用和线宽。`display/visibility/opacity/font-size/font-family` 均按 CSS 优先级处理，同节点 inline style 优先于 presentation attribute，可继承属性采用最近的直接声明，避免双向误判。`node_count` 仍只验证声明，不能从像素证明节点数。
+
+#### 每图必须执行的“生成 → 渲染 → 局部修复 → 复检”轮次
+
+以下提示是交给 **Agent 和环境真实图像工具**的操作指令，不是 `style_registry.py` 的功能；脚本只验证文件和 DOM，不会根据提示生图。每轮在 `/app/work/rounds/{figure_id}/rNN/` 保留输入副本、工具提示、实际输出、渲染图和复检记录，最终只复制通过轮次到 `/app/output`。
+
+1. **r01 生成/编辑**：向真实工具同时附加共同 reference、当前 source 和资产，使用下述提示，变量必须替换为注册表真实值，不可只保存提示而不调用工具：
+
+   ```text
+   仅编辑 {source_path}，输出可编辑 SVG 到 {round_svg_path}。
+   共同参考：{reference_path}；资产到阶段映射：{asset_map_json}。
+   全局字体为 {font_family}，描边为 {stroke_color} / {stroke_width_pt} pt。
+   保留这些 id、文字、几何和科学关系：{preserve_contract_json}。
+   只允许目标素材与视觉样式变化；不得改变数据、节点数量、箭头因果、坐标轴或非目标布局。
+   ```
+
+2. **真实渲染**：用环境已有渲染器把该轮 SVG 渲染为 PNG；例如环境提供 rsvg-convert 时可执行 `rsvg-convert {round_svg_path} > {round_png_path}`，否则使用实际可用的渲染工具。记录完整命令/工具版本、退出状态和输出 hash；渲染失败则本轮失败，不创建空 PNG，也不声称脚本已渲染。打开渲染图，与 source/reference 并排核对并记录问题所对应的元素 id。
+
+3. **先跑审计，再生成 rNN+1 局部修复提示**：每轮更新注册表输出路径到本轮文件并运行 `validate`。将 `style_validation.json` 中真实失败项、上一轮 SVG 和渲染图一起交给编辑工具，禁止用“整张重画”规避局部问题：
+
+   ```text
+   在 {previous_round_svg_path} 上只修复 {failed_element_ids}。
+   必须消除这些已测问题：{failed_checks_json}。
+   字体失败：只给可见 text/tspan 设置或继承 {font_family}，隐藏文字不算。
+   id/几何失败：从源恢复对应标签和几何属性，不改其他节点。
+   保留所有已通过检查；输出 {next_round_svg_path}，不得整图栅格化。
+   ```
+
+   `series_cross_figure_declared_sets` 中的数据颜色或线宽集合差异只是报告，不要把允许的数据色强行改成同色；若 `series_enforced_global_font` 失败，则必须逐图修复可见文字的真实 direct/inherited 字体声明。
+
+4. **复检并决定下一轮**：重新渲染 rNN+1，重新执行相同 `validate` 和人工视觉清单；确认旧失败已消失且没有新失败，记录本轮 SVG SHA-256、源/输出可见文字数、保留 id 几何差数及资产 hash 缺失/复用。未通过就仅针对新失败进入下一轮；达到真实通过后才把 `generated:true` 用于最终输出。工具不可用或轮次耗尽仍有问题时交付 `partial`，列出未决项。
 
 ### 4. 静态校验与最终交付
 
@@ -56,7 +86,7 @@ python /skills/weekly-skill/scripts/style_registry.py validate \
   --config /app/output/series_style.json --work /app/output
 ```
 
-它写 `/app/output/style_validation.json`，检查文件存在、路径不逃逸、必需对象/数量声明、HEX、重复 stage、已声明生成输出非空。`all_pass=true` 不等于视觉或科学验收通过。
+它写 `/app/output/style_validation.json`，检查文件存在、路径不逃逸、必需对象/数量声明、HEX、重复 stage、已声明生成输出非空。`series_checks`/`series_metrics` 还逐 SVG 汇总 SHA-256、可见字体/颜色/线宽集合、源/输出可见文字数和保留 id 几何差数，并汇总资产 hash 复用与缺失；多图强制样式时逐图验证可见文字实际声明全局字体。跨图集合差异仅作报告，允许的数据颜色差异不会单独判失败。`all_pass=true` 不等于视觉或科学验收通过。
 
 `/app/work/results_bundle.json` 示例结构：
 
@@ -94,4 +124,4 @@ python -B /skills/weekly-skill/scripts/style_registry.py --self-test
 python -B /skills/weekly-skill/scripts/verify_contract.py --self-test
 ```
 
-自检使用临时合成有效/无效 SVG，验证注册表、路径边界和真实 XML/DOM 检查，不代表正式图稿生成或视觉效果。
+自检使用临时合成有效/无效 SVG，验证注册表、路径边界、真实 XML/DOM 检查及 inline style 对显隐/字体属性的双向优先级，不代表正式图稿生成或视觉效果。

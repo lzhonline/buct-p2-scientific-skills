@@ -644,8 +644,8 @@ def case_labels(ctx):
         "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='120' viewBox='0 0 320 120'>\n"
         "  <!-- Synthetic source/edited structural fixtures; not scientific output. -->\n"
         "  <path id='stable-mark' d='M0 0 L10 10' fill='none' stroke='#112233'/>\n"
-        "  <text id='title' x='12' y='30'>%s</text>\n"
-        "  <text id='axis' x='12' y='60'>%s</text>\n"
+        "  <text id='title' xml:lang='en' x='12' y='30'>%s</text>\n"
+        "  <text id='axis' xml:lang='en' x='12' y='60'>%s</text>\n"
         "</svg>\n"
     )
     write_text(source_svg, svg_template % ("Control", "bad"))
@@ -659,7 +659,8 @@ def case_labels(ctx):
         "fixture_only": True,
         "source_svg": str(source_svg),
         "edited_svg": str(edited_svg),
-        "target_element_ids": ["title", "axis"],
+        "target_element_map": {item["id"]: item["id"] for item in plan["labels"]},
+        "target_element_ids": ["title", "axis"],  # Legacy compatibility; the map is mandatory for SVG.
         "labels": [
             {"id": item["id"], "text": item["expected"], "language": item["language"]}
             for item in plan["labels"]

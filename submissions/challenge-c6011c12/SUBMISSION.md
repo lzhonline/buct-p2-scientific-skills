@@ -6,8 +6,8 @@
 
 ## 好作品
 
-本提交提供 `series_style.json` 工作流和 `scripts/style_registry.py`。注册表集中管理来源、输出、方向、节点保留、对象资产/阶段/数量及全局 palette/font/stroke/icon。除路径、计数和冲突检查外，验证器对生成 SVG 实测 XML/DOM、方向、可编辑图形、文本可编辑性、整幅 base64 栅格冒充，以及可选 id/精确文本/字体/填充/描边约束，并记录资产与 SVG SHA-256。Skill 明确要求 Agent 调用实际图像生成/编辑工具，逐图复用同一 reference + asset map，真实渲染并视觉检查；脚本没有也不声称有图像生成能力。
+本提交提供 `series_style.json` 工作流和 `scripts/style_registry.py`。注册表集中管理来源、输出、方向、节点保留、对象资产/阶段/数量及全局 palette/font/stroke/icon。除路径、计数和冲突检查外，验证器对生成 SVG 实测 XML/DOM、方向、可编辑图形、文本可编辑性、整幅 base64 栅格冒充，以及可选 id/精确文本/字体/填充/描边约束。新增 `series_checks`/`series_metrics` 逐图汇总 SVG SHA-256、可见字体/颜色/线宽、源/输出可见文字数、保留 id 几何差数，并汇总资产 hash 复用/缺失；多图强制样式时逐可见文字核实全局字体，跨图数据颜色差异只报告不误杀。Skill 明确要求 Agent 调用实际图像生成/编辑工具，执行可复核的分轮生成、真实渲染、按失败 id 局部修复和复检；脚本没有也不声称有图像生成能力。
 
 ## 好效果
 
-本地真实验证仅覆盖合成边界：`style_registry.py --self-test` 的有效注册表通过，缺失素材、路径逃逸、非法数量、非法颜色、重复 stage、空生成输出等篡改被拒绝。仓库级 `python -B tests/audit_buct_figures.py` 与另两题共同运行 14 项测试并通过；本包覆盖非法 SVG/命名空间、超画布栅格冒充、隐藏占位文字、几何或保留 id 改变、响应式 viewBox、渐变 stop-color、线宽和仅通用字体等边界。未在本地生成正式案例图稿，未声称完成正式案例视觉评分，未预填与基础 Agent 的对照分数；这些需平台用真实案例和图像工具验证。
+本地真实验证仅覆盖合成边界：`style_registry.py --self-test` 的有效注册表与 inline 优先案例通过，缺失素材、路径逃逸、非法数量、非法颜色、重复 stage、空生成输出、inline 错误字体和 inline 隐藏等 8 类篡改被拒绝。仓库级 `python -B tests/audit_buct_figures.py` 与另两题共同运行 22 项测试并通过；本包覆盖非法 SVG/命名空间、超画布栅格冒充、隐藏占位文字、几何或保留 id 改变、响应式 viewBox、渐变 stop-color、线宽和仅通用字体等边界，并验证系列真实汇总、允许颜色差异不误杀、资产 hash 复用、隐藏全局字体声明不能代替可见文字，以及 display/visibility/opacity/font-size/font-family 的 inline style 与 presentation attribute 双向 CSS 优先级。未在本地生成正式案例图稿，未声称完成正式案例视觉评分，未预填与基础 Agent 的对照分数；这些需平台用真实案例和图像工具验证。
