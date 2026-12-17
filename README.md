@@ -2,7 +2,9 @@
 
 本仓库按北化分站官网的 **10 个正式 challenge ID** 组织提交包：数据分析 4 题、科研绘图 3 题、学术 PPT 3 题。10 个包均已完成本地实现、独立合成回归、主脚本自检、资源合规和文档/CLI 一致性检查。
 
-**当前没有向比赛平台提交，没有运行正式隐藏案例，也没有平台分数或 baseline 对照结果。GitHub 远端授权暂缓，因此尚未推送，未生成 `GITHUB_URL.txt`。**
+公开仓库：<https://github.com/lzhonline/buct-p2-scientific-skills>
+
+**当前没有向比赛平台提交，没有运行正式隐藏案例，也没有平台分数或 baseline 对照结果。**
 
 官方总页：<https://play.bohrium.com/station/buct/p2>
 
@@ -25,13 +27,14 @@
 
 ## 2. 提交包结构
 
-每包含 7–8 个 UTF-8 文本文件：
+每包含 8–9 个 UTF-8 文本文件：
 
 ```text
 submissions/<official_challenge_id>/
 ├── SKILL.md                     # name/description frontmatter + 运行契约 + 标准流程 + 异常处理
 ├── README.md                    # 接口、输入输出、依赖、适用边界和自查
 ├── SUBMISSION.md                # 好任务 / 好作品 / 好效果（仅写真实本地验证）
+├── GITHUB_URL.txt               # 本仓库真实公开地址
 ├── examples/minimal_example.md  # 合成输入的最小调用示例
 └── scripts/
     ├── <tool>.py                # 题目专用工具，提供 --self-test
@@ -107,13 +110,13 @@ python -B tests/run_all_tests.py --slides-python "D:\path\to\python.exe"
 
 `tests/validate_submissions.py` 固定校验上述 10 个 ID，缺失或出现额外目录都会失败。当前结果：
 
-- **10/10 包通过，75 个文本文件，总计约 965 KiB**。
-- 单包 7–8 个文件；单文件低于 500 KB、单包低于 2 MB。
+- **10/10 包通过，85 个文本文件，总计约 965 KiB**。
+- 单包 8–9 个文件；单文件低于 500 KB、单包低于 2 MB。
 - 无二进制、符号链接、缓存、占位符或疑似凭据。
 - `SKILL.md` frontmatter、`README.md`、`SUBMISSION.md`、最小示例和必需主脚本齐全。
 - 所有脚本 `--help` 返回 0；10 份共享契约助手逐字节一致。
 
-正式提交时只选择对应 `submissions/<challenge_id>/`，不要把整个仓库、测试输入或演示产物作为 Skill 包上传。每个包取得真实公开 GitHub 地址后，再在其根目录加入 `GITHUB_URL.txt`。
+正式提交时只选择对应 `submissions/<challenge_id>/`，不要把整个仓库、测试输入或演示产物作为 Skill 包上传。每包根目录的 `GITHUB_URL.txt` 均指向上述真实公开仓库。
 
 ## 6. 目录地图
 
@@ -123,8 +126,8 @@ bohrium/buct-p2/
 ├── tests/                    # 合成回归、CLI/契约/资源检查、演示输入生成
 ├── demo_outputs/             # 早期通用引擎的合成端到端演示，不是正式答案
 ├── requirements-dev.txt      # 本地测试依赖
-├── .github/workflows/        # 推送后运行的合成测试 CI（当前尚未推送）
+├── .github/workflows/        # 推送后运行的合成测试 CI
 └── README.md
 ```
 
-比赛提交和 GitHub 推送仍需单独操作；本仓库不会自动执行这些动作。
+比赛提交仍需单独授权和操作；本仓库不会自动向比赛平台提交。
