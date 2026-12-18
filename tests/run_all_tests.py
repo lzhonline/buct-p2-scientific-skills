@@ -39,7 +39,7 @@ def run_one(results, label, python_exe, script, tmp_root):
     combined = (proc.stdout + "\n" + proc.stderr).strip()
     lines = [line for line in combined.splitlines() if line.strip()]
     results.append({"name": label, "exit": proc.returncode,
-                    "tail": lines[-120:]})
+                    "head": lines[:12], "tail": lines[-120:]})
     return proc.returncode == 0
 
 
@@ -101,6 +101,8 @@ def main():
     for r in results:
         print("%-20s %s" % (r["name"], "PASS" if r["exit"] == 0 else "FAIL(%s)" % r["exit"]))
         if r["exit"] != 0:
+            for line in r.get("head", []):
+                print("  " + line)
             for line in r["tail"]:
                 print("  " + line)
     print("ALL %d CHECKS PASSED (synthetic/local only)" % len(results) if ok else "CHECKS FAILED")

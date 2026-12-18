@@ -1281,7 +1281,7 @@ def parent_main(full=False):
                                             "family exceeded its hard subprocess timeout", distorted=False))
             except Exception as exc:
                 worker_errors.append(record("worker-" + family, family, "worker_crash_or_protocol", False,
-                                            {"timeout_seconds": timeout}, short(exc), distorted=False))
+                                            {"timeout_seconds": timeout}, short(exc, 4000), distorted=False))
             finally:
                 family_timings[family] = round(time.perf_counter() - family_started, 3)
 

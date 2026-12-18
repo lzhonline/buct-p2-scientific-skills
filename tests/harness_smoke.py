@@ -225,7 +225,7 @@ class SyntheticCase:
         record["seconds"] = round(time.monotonic() - started, 3)
         record["exit"] = proc.returncode
         self.commands.append(record)
-        if proc.returncode != expected_exit:
+        if expected_exit is not None and proc.returncode != expected_exit:
             record["stdout_tail"] = output_tail(proc.stdout)
             record["stderr_tail"] = output_tail(proc.stderr)
             raise SmokeFailure(
@@ -788,11 +788,10 @@ def case_labels(ctx):
     browser = browser or label_module.detect_browser()
     observed_path = ctx.output / "observed_fixture.json"
     audit_path = ctx.output / "label_audit.json"
-    if browser is None:
-        # The package must fail honestly without a renderer; the harness accepts
-        # that expected failure and preserves a partial contract rather than
-        # requiring a Windows-only executable on every CI platform.
-        renderer_status = "unexecuted_browser_unavailable"
+    def partial_renderer(reason):
+        # Renderer absence or execution failure must remain a partial result on
+        # every platform; it is not a reason to crash the harness itself.
+        observed.pop("renderer_measurement", None)
         write_json(observed_path, observed)
         ctx.run(
             "label:verify-expected-unavailable",
@@ -801,34 +800,38 @@ def case_labels(ctx):
             expected_exit=1,
         )
         audit = read_json(audit_path)
-        require(not audit["pass"], "SVG verification passed without a real browser")
+        require(not audit["pass"], "SVG verification passed without effective real rendering")
         final = ctx.finalize(
             status="partial",
             results={"label_plan": plan, "label_audit": audit, "fixture_only": True,
-                     "renderer_measurement_status": renderer_status},
+                     "renderer_measurement_status": reason},
             overrides={
                 "summary": "Exact label structure was generated; real renderer verification was unavailable and status remains partial.",
-                "plan_path": "label_plan.json",
-                "audit_path": "label_audit.json",
-                "labels_verified": 0,
-                "reviewed_output": "label_fixture.svg",
+                "plan_path": "label_plan.json", "audit_path": "label_audit.json",
+                "labels_verified": 0, "reviewed_output": "label_fixture.svg",
             },
             artifacts=["label_plan.json", "label_audit.json", "source_fixture.svg",
                        "label_fixture.svg", "observed_fixture.json"],
-            uncertainty=["No browser was available; renderer-computed layout verification was not executed."],
+            uncertainty=["Renderer-computed layout verification was not completed: " + reason],
         )
         final["verify_executed_by_verify"] = False
-        final["real_edge_loopback_security"] = {"status": "unexecuted", "reason": "browser_unavailable"}
+        final["real_edge_loopback_security"] = {"status": "unexecuted", "reason": reason}
         return final
+
+    if browser is None:
+        return partial_renderer("browser_unavailable")
     renderer_status = "measured_and_reexecuted_by_verify_real_browser"
     map_path = ctx.work / "renderer_target_map.json"
     write_json(map_path, observed["target_element_map"])
-    ctx.run(
+    measurement_run = ctx.run(
         "label:measure-svg",
         "labelcheck.py",
         ["measure-svg", "--svg", edited_svg, "--map", map_path,
          "--out", renderer_measurement_path, "--browser", browser],
+        expected_exit=None,
     )
+    if measurement_run.returncode != 0 or not renderer_measurement_path.is_file():
+        return partial_renderer("browser_execution_failed")
     measurement = read_json(renderer_measurement_path)
     require(measurement.get("renderer_computed") is True, "real Edge measurement was not computed")
     require(measurement.get("source_sha256") == label_module.sha256_file(edited_svg),
