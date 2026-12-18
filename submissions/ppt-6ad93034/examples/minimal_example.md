@@ -45,6 +45,22 @@
 }
 ```
 
+### 内容锚点与旧计划边界
+
+上述 XLSX 片段只演示旧结构/数据定位，因此会输出 `legacy_structure_only` warning，不能声称来源内容通过。若本轮还引用论文结论，可在 sources/evidence 镜像中同时加入如下真实 PDF 锚点（引文必须存在于合成 PDF 第 6 页）：
+
+```json
+{"source": "paper.pdf", "page": 6, "locator": "PDF p.6, Results, Table 2",
+ "evidence_quote": "第二组响应更新为 12.5。", "claim_quote": "本页比较来自指定工作表区间",
+ "expected_numbers": [12.5], "table": "Table 2"}
+```
+
+TXT/MD/JSON 由 `evidence_map` 直读，PDF 由环境 pdftotext 按页提取；引文空白归一化后精确包含。expected_numbers 只接受无逗号或合法千分位分组（可带符号/小数/指数），来源 token 同样处理；合法 `1,234` 可匹配 `1234`，`1,2`、`12,34`、`1,234,56` 等非法期望报 `invalid_number_syntax`，不得拆成 `12` 等子串误配。若声明 `"evidence_requirements": {"source_content": "required"}`，未读、错页、错数字、缺引文或不支持来源均不能总体 pass；pdftotext 缺失明确 `unexecuted`/`unverified`。XLSX 的真实数据绑定仍由 `native_chart_checks` 负责，不能把这个只有 workbook 的旧示例写成 required 文本证据已通过。
+
+所有锚点通过仅为 `anchors_verified`；本例显式 `claim_quote` 也必须真实存在于 PDF 第 6 页，且完整规范化 claim 要包含在该 quote 中，才可 `textually_supported`。只有 paraphrase/数字相关时为 `anchors_verified_semantics_unverified`，部分来源文字支持为 `partially_textually_supported`，required 下均不能 `all_pass=true`。claim improves 对 quote did not improve 报 `negation_mismatch`。即使文本包含，输出仍显式 `semantic_entailment=unverified`，不证明语义蕴含或科学真实性。
+
+若启用 `narrative_checks`，局部编辑还须保留 problem/method/results/limitations/conclusion 的显式 page_map 及各自内容证据；缺证据为 partial，重复 notes 会失败，标题关键词不算覆盖。每页 claim_status 也可能是 unsupported 或 unverified。
+
 ## 验证与受控编辑
 
 ```bash

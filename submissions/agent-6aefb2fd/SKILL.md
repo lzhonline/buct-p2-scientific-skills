@@ -30,10 +30,10 @@ description: 多步骤科研数据分析（科研数据分析方向，Harbor Ski
      --input /input --case /input/case.json \
      --out /app/output --work /app/work --max-figures 3
    ```
-   产出：`/app/output/result.json`、`report.md`、`tables/cleaned_*.csv`、`tables/descriptive.csv`、`tables/group_tests.csv`、`tables/correlations.csv`、`tables/regressions.csv`、`figures/*.png|svg`；`/app/work/snapshots/input_manifest.json`。
+   产出：`/app/output/result.json`、`report.md`、`tables/cleaned_*.csv`、`tables/descriptive.csv`、`tables/group_tests.csv`、`tables/correlations.csv`、`tables/regressions.csv`、`figures/*.png|svg`；若 case 显式配置多变量模型，另有 `tables/multivariate_regressions.csv`；`/app/work/snapshots/input_manifest.json`。
 
 3. **把 task.md 的问题映射到证据**
-   - 对每个问题，从 `result.json["results"]`（`tables`、`descriptive_statistics`、`group_tests`、`correlations`、`regressions`、`figures`）取数作答；报告中引用的每个数字必须逐字来自 `result.json` 或 `tables/*.csv`。
+   - 对每个问题，从 `result.json["results"]`（`tables`、`descriptive_statistics`、`group_tests`、`correlations`、`regressions`、显式配置时的 `multivariate_regressions`、`figures`）取数作答；报告中引用的每个数字必须逐字来自 `result.json` 或 `tables/*.csv`。多变量模型必须在 case 写清 outcome/predictors/table，不能根据结果好坏改列或自动选显著模型。
    - 契约要求的叙述性字段（如 `summary`、`answer`、`report`）由你撰写后写入一个 JSON（如 `/app/work/overrides.json`），再重跑流水线带上 `--overrides`，让 `result.json` 同时携带契约字段与计算结果：
      ```bash
      python /skills/weekly-skill/scripts/analyze.py --input /input --case /input/case.json \
@@ -74,6 +74,7 @@ verify_contract.py
 - **字段画像**：每列缺失数/缺失率、唯一值、数值可解析比例、dtype 推断；数值列给出 min/max/mean/median。空白、常见文本缺失标记（`NA`/`N/A`/`NaN`/`null` 等）及非有限数统一计为缺失，原值仍保留在清洗表。
 - **清洗（不静默改动）**：空行剔除；完全重复行只保留首条并记录原始数据中的 1-based 行号；缺失值不填补（计数写入 `missingness` 与清洗日志）；数值列 IQR(1.5) 离群点只**标记**不删除；清洗表单独输出为 `cleaned_*.csv`。
 - **统计**：总体/分组描述统计；数值×分类做 Welch t 检验或单因素 ANOVA，并做 Holm-Bonferroni 校正；数值两两做 Pearson 与 Spearman 相关；对最强的 5 对做简单 OLS。每条跨表汇总记录携带 `table` 与 `source_file`，常量列等不可计算情形保留为缺失而不中断。
+- **显式多变量 OLS**：仅 `case.multivariate_ols` 明确 outcome/predictors 时运行，多表须指定 table。数值 complete-case 不插补，最终 `n>p+2`；高缺失/非数值/常量/共线 exclusion 全记录。NumPy 用 `lstsq`，stdlib 用带尺度部分主元高斯消元；报告系数/SE、标准化系数、调整 R²、RMSE、VIF、残差诊断和 deterministic K 折 CV（seed、每折与 pooled R²/RMSE），单独写多变量表，不改变简单 OLS。
 - **图表**：优先用 matplotlib 生成柱状图（均值±SD）、散点+OLS、直方图，同时输出 PNG 与可编辑 SVG（`svg.fonttype=none`）；无 matplotlib 时用内置 SVG 柱状图兜底。多表输入按表选择统计和变量，图清单标明来源；`--max-figures` 仍限制总数。
 - **报告**：`report.md` 与 `result.json` 由同一个 metrics 字典渲染，保证正文数字与结果同源。
 
@@ -95,11 +96,11 @@ python /skills/weekly-skill/scripts/verify_contract.py --self-test
 python /skills/weekly-skill/scripts/analyze.py --self-test
 ```
 
-`analyze.py --self-test` 同时覆盖无表头 CSV、内部空行、文本/非有限缺失、常量列、完美 OLS 和无 openpyxl 的最小 XLSX；这些边界不应导致静默丢数据或全流程异常。
+`analyze.py --self-test` 同时覆盖无表头 CSV、内部空行、文本/非有限缺失、常量列、完美 OLS、无 openpyxl 的最小 XLSX，以及精确多变量系数、共线排除、VIF 和 seeded CV；这些边界不应导致静默丢数据或全流程异常。仓库 `tests/audit_data_analysis.py` 当前为 12/12 独立测试。
 
 ## 适用边界与限制
 
 - 面向表格型数据分析（CSV/XLSX/SQLite）；不做图像/PDF 解析，不替用户选择统计方法是否科学（只给常规方法与前提提示）。
 - 统计检验假设（正态性、方差齐性）未自动检验；小样本 p 值仅供参考，报告中已注明。
-- 自定义模型（混合效应、生存分析、加权、复杂抽样）不在流水线内，需由 Agent 在 `/app/work` 编写补充脚本并保留复算路径。
+- 流水线内多变量方法仅限显式配置的常规 OLS，不做自动变量选择；混合效应、生存分析、加权、复杂抽样等仍需 Agent 在 `/app/work` 编写补充脚本并保留复算路径。CV/残差诊断不证明模型正确或因果。
 - 不包含任何正式案例答案；正式 3 个案例由评测平台提供并在评测容器内运行。

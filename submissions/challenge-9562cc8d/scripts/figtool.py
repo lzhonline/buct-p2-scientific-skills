@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import math
 import os
@@ -61,7 +62,7 @@ def read_csv_table(path):
         delim = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
     except Exception:
         delim = ","
-    raw_rows = list(csv.reader(text.splitlines(), delimiter=delim))
+    raw_rows = list(csv.reader(io.StringIO(text), delimiter=delim, strict=True))
     # Keep physical 1-based line numbers even when blank lines are ignored as records.
     rows = [(i, r) for i, r in enumerate(raw_rows, start=1)
             if any(str(c).strip() != "" for c in r)]

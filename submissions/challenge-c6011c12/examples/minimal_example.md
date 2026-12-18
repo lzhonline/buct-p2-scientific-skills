@@ -59,6 +59,6 @@ python /skills/weekly-skill/scripts/verify_contract.py --case /input/case.json \
   --result /app/output/result.json --out-dir /app/output
 ```
 
-`style_validation.json` 的 `series_metrics.svgs` 可核对每图 SVG SHA-256、可见字体/颜色/线宽、源/输出可见文字数及保留 id 几何差数；`assets.missing` 必须为空，`hash_reuse` 用于追踪复用。显隐和字体继承按 CSS 优先级解析，同节点 inline style 的 `display/visibility/opacity/font-size/font-family` 优先于 presentation attribute，不能用属性覆盖反向制造误判。跨图颜色集合不同只是信息，多图 `enforce_svg_style:true` 时则每图可见文字都必须实际声明全局字体。
+`style_validation.json` 的 `scientific_topology` 会逐一比较源/输出所有可见图形的顺序、id、tag、几何签名（含无 id/无 marker 节点）、可见文字数和 marker 方位；删除无 id path、同 id path/rect 移动或替换、顺序交换、反转箭头都会失败，合法 fill/stroke/dasharray 变化可通过。defs 不在声明处重复计数，use 及其可见实例按实例计数。`series_metrics.svgs` 可核对每图 SVG SHA-256、可见字体/颜色/线宽、源/输出可见文字数、actual XML 实例数、marker connector 数及保留 id 几何差数；actual 实例数只是实测 XML 指标，不要求等于示例声明的语义 `node_count`。`assets.missing` 必须为空，`hash_reuse` 用于追踪复用。显隐和字体静态解析支持简单 tag/.class/#id、逗号、源码顺序与 `!important`，inline 覆盖普通 class/属性且祖先隐藏生效；复杂选择器不是完整 CSS 引擎的保证范围，必须真实渲染复核。跨图颜色集合不同只是信息，多图 `enforce_svg_style:true` 时则每图可见文字都必须实际声明全局字体。
 
 `results_bundle.json` 的 `results` 填真实 `figures` 和 `validation`，`sources` 指向真实 `/input` 文件，`artifacts` 列出真实 SVG、PNG、两个配置及审计 JSON，`uncertainty` 记录未完成的视觉/工具检查，`overrides` 仅映射实际 `output_contract` 字段。最终 `result.json` 由组装器保留完整契约；示例未提供任何伪造数值或平台效果。

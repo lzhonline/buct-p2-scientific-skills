@@ -5,7 +5,7 @@ Challenge `challenge-a0e888fa`。提供非填补、显式规则、可逐行复�
 ## 文件与依赖
 
 - `scripts/clean_data.py`：主 CLI 与可导入 API。
-- `scripts/analyze.py`：从 `agent-6aefb2fd` 原样复制，只复用读取/解析/分位数等函数。
+- `scripts/analyze.py`：与 `agent-6aefb2fd`、`challenge-c0e1e220` 的对应文件保持 byte-identical，只复用读取/解析/分位数等函数；其中新增的显式 case 多变量 OLS 不改变本清洗 Skill 的规则、输出或默认行为。
 - `scripts/verify_contract.py`、`scripts/finalize_result.py`：共享契约工具，原样复制。
 - 仅需 Python 标准库；XLSX 可用内置 ZIP/XML 读取，安装 openpyxl 时增强兼容性。无需网络、账号或 SciPy。
 
@@ -85,4 +85,4 @@ python -B scripts/clean_data.py --self-test
 python -B ../../tests/audit_buct_data.py
 ```
 
-均只创建临时合成数据；`-B` 防止 `__pycache__` 进入提交包。
+均只创建临时合成数据；`-B` 防止 `__pycache__` 进入提交包。当前 `audit_buct_data.py` 含 cleaning 8、statistics 13、visualization 2 个 check groups；本清洗 Skill 的 8 个 cleaning groups 覆盖零/缺失、单位、重复/key 冲突、无填补、lineage、未知单位、全缺失和表头边界。扩展统计测试不改变清洗契约。

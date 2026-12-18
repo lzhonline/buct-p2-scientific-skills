@@ -43,16 +43,40 @@ python scripts/verify_contract.py --self-test
 | `tables/descriptive.csv` | 总体与分组描述统计 |
 | `tables/group_tests.csv` | Welch t / 单因素 ANOVA + Holm 校正 |
 | `tables/correlations.csv` | Pearson 与 Spearman 相关 |
-| `tables/regressions.csv` | 最强相关对的简单 OLS |
+| `tables/regressions.csv` | 最强相关对的简单 OLS（既有行为不变） |
+| `tables/multivariate_regressions.csv` | 仅 case 显式配置时生成的多变量 OLS 汇总、系数/标准化系数、VIF、CV、诊断与来源 |
 | `figures/*.png, *.svg` | 柱状图（均值±SD）、散点+OLS、直方图 |
 
 `/app/work/snapshots/input_manifest.json` 保存输入文件清单、大小与 SHA-256。
+
+## 显式多变量 OLS 配置
+
+不会在数值列之间自动猜测 outcome/predictors，也不会按 p 值选模。只有 `case.json` 含 `multivariate_ols`（对象或对象数组）才执行；多表输入必须给唯一 `table`（表名或 `source_file`）：
+
+```json
+{
+  "multivariate_ols": {
+    "name": "primary_adjusted_model",
+    "table": "data",
+    "outcome": "y",
+    "predictors": ["x1", "x2"],
+    "max_missing_rate": 0.2,
+    "cv_folds": 5,
+    "cv_seed": 7,
+    "solver": "auto"
+  }
+}
+```
+
+默认 `max_missing_rate=0.2`、`cv_folds=5`、`cv_seed=0`、`solver=auto`。仅数值完整 case 进入模型，整行排除数和 1-based 源行明确记录，绝不插补；高缺失/非数值/ID-like、常量、与更早 predictor 共线的列被排除并给出原因。最终保留 p 个 predictors 后必须满足 `n>p+2`。`cv_folds:0` 可显式禁用 CV；K 限 `[2,min(20,n)]` 且每个训练折也须满足样本量约束。
+
+NumPy 可用时 `solver:auto` 使用 `numpy.linalg.lstsq`；无 NumPy 时使用带尺度部分主元的高斯消元解正规方程并明确标记 solver，也可强制 `stdlib`/`numpy`。输出原始系数/SE/t/p、标准化系数、R²/调整 R²、RMSE（SSE/n）、VIF、残差矩/行序 Durbin–Watson/拟合值-|残差|诊断，以及 seeded K 折 out-of-fold pooled R²/RMSE 和每折记录。完全共线不伪造系数；不可计算值保持 null。结果写 `results.multivariate_regressions`、`tables/multivariate_regressions.csv` 和报告表，并带 `table`/`source_file`。
 
 ## 方法要点
 
 - **不静默改数据**：空行、完全重复行（记录原始数据中的 1-based 行号）、IQR 离群点标记、缺失计数全部写入 `cleaning_log`；缺失不填补，离群不删除。`NA`/`N/A`/`NaN`/`null`/`None`/`missing` 及非有限数与空白采用同一缺失口径，清洗表保留原值。
 - **摄入边界**：全数值首行，以及 Iris 这类“数值列 + 类别标签”且与后续行类型模式一致的首行，识别为无表头数据并生成 `column_1...`，推断写入清洗日志；表头判断是显式启发式，需结合 task.md/数据字典复核。空行保留到清洗阶段再记账，不规则行的额外单元格生成新列而不丢弃。
-- **统计实现**：Welch t 检验（Welch–Satterthwaite 自由度）、单因素 ANOVA、Pearson/Spearman、简单 OLS；p 值用正则不完全 Beta/Gamma 函数计算，不依赖 SciPy。完美 OLS 拟合报告 `slope_se=0`，非零斜率的 `p=0`；其他不可计算统计保持缺失。
+- **统计实现**：Welch t 检验（Welch–Satterthwaite 自由度）、单因素 ANOVA、Pearson/Spearman、简单 OLS；p 值用正则不完全 Beta/Gamma 函数计算，不依赖 SciPy。完美 OLS 拟合报告 `slope_se=0`，非零斜率的 `p=0`；其他不可计算统计保持缺失。显式多变量 OLS 是新增独立结果集合，不回写或改变这些既有单变量结果。
 - **多表来源**：汇总统计行和图表清单均带 `table`、`source_file`；各表只使用自己的检验与相关结果绘图，避免跨表错配。
 - **多重比较**：所有组间检验统一做 Holm-Bonferroni 校正，报告中同时给出原始 p 与校正 p。
 - **同源渲染**：`report.md` 中每个数字直接取自 `results` 字典；`result.json` 写入后由 `verify_contract.py` 复核。
@@ -71,4 +95,4 @@ python scripts/verify_contract.py --self-test   # 契约守卫：字段映射、
 python scripts/analyze.py --self-test           # 合成数据 + 无表头/空行/缺失/常量列/精确 OLS/XLSX 边界
 ```
 
-开发仓库还可运行 `python -B tests/audit_data_analysis.py`（从 `bohrium/buct-p2` 目录），独立覆盖 CSV、SQLite、XLSX、多表来源与退化统计；该测试不写入提交包。
+开发仓库还可运行 `python -B tests/audit_data_analysis.py`（从 `bohrium/buct-p2` 目录）。当前独立测试为 **12/12**：除 CSV、SQLite、XLSX、多表来源与退化统计外，精确核验 `y=1+2*x1+3*x2` 多变量系数、共线/常量/高缺失排除、完整 case、VIF、stdlib/NumPy solver、seeded CV 重现与报告来源；该测试不写入提交包。

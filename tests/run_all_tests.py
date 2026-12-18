@@ -63,6 +63,7 @@ def main():
         ("audit:buct-ppt", sys.executable, "tests/audit_buct_ppt.py"),
         ("audit:export-render", sys.executable, "tests/audit_export_render.py"),
         ("audit:model-benchmark", sys.executable, "tests/audit_model_benchmark.py"),
+        ("audit:fuzz-robustness", sys.executable, "tests/fuzz_robustness.py"),
         ("selftest:agent-data", sys.executable, "submissions/agent-6aefb2fd/scripts/analyze.py"),
         ("selftest:cleaning", sys.executable, "submissions/challenge-a0e888fa/scripts/clean_data.py"),
         ("selftest:statistics", sys.executable, "submissions/challenge-c0e1e220/scripts/statcheck.py"),

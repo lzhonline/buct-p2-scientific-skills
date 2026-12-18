@@ -43,6 +43,7 @@ Agent 用环境实际提供的图像编辑工具处理 `/app/work` 中的源图�
   "edited_svg": "/app/output/figure-en.svg",
   "target_element_map": {"旧标题": "title"},
   "target_element_ids": ["title"],
+  "renderer_measurement": "/app/work/renderer_measurement.json",
   "labels": [{"id": "旧标题", "text": "H₂O (control; n = 3, 25 °C)", "language": "en"}],
   "extra_labels": [],
   "unrequested_languages": [],
@@ -57,11 +58,16 @@ Agent 用环境实际提供的图像编辑工具处理 `/app/work` 中的源图�
 
 这份记录必须由真实视觉核对产生；不能根据计划复制后就声称看过图。输出 SVG 的 `title` 节点还须有真实 `xml:lang="en"`。map 的键 `旧标题` 是计划 id，值 `title` 是输出元素 id；真实 SVG 必须提供 map，旧 `target_element_ids` 可同时保留，但必须是相同唯一 id 集合，不能代替 map。缺 map 时审计明确报 `unverified_missing_target_element_map` 并失败。`title` 必须在源和输出 SVG 中各出现一次且为可见 text/tspan。审计直接从输出 DOM 取文字和语言，伪造 `observed.labels` 无法覆盖 SVG 错字；随后剔除目标节点并比较其余规范化 DOM，只改标题可通过，轴、曲线、其他标签或属性改变会失败。位图任务则改填 `source_image`、`edited_image` 和覆盖目标文字的 `target_regions`，由 Pillow 实测蒙版外像素差分。
 
-若标题节点有明确 `x="10" y="15" data-bbox="10,10,120,20"`（或其他真实坐标/四数值）和 `font-size="10"`，审计自动派生 `source=svg_data_bbox` 的标签框并做边界/重叠/字号检查，同时用 `svg_data_bbox_anchors` 验证 x/y 锚点落在声明框内。tspan 可从父 text 取得锚点；缺失、非法、越界或多个目标同 x/y 都失败，分离的假 bbox 不能掩盖同位置文字。框与锚点都只是 DOM 声明提取，不是脚本计算的渲染框，也不声称 renderer computed。没有完整可解析 bbox 时，需要框检查就由 Agent 根据真实渲染提供 `label_boxes`，不得猜测。
+mapped SVG 必须有可用 Chrome/Edge/Chromium。可先执行真实 `measure-svg` 并提供上例 `renderer_measurement` 作为浏览器提示；`verify` 无论如何都会重新调用真实测量，对当前 SVG SHA-256、map、canvas 和每标签新框/computed 字号做越界、重叠与最小字号检查，报告 `executed_by_verify=true`。已有 JSON 中的 boxes、`data-bbox/bbox`、x/y 锚点与 Agent `label_boxes` 都只是 informational，不能派生审计框或覆盖新测量。没有浏览器、伪造浏览器路径或执行失败时 verify 失败，不能手写正确 hash/map/canvas/分离框冒称通过。测量器还会移除源 SVG 主动内容和资源引用，使用严格 CSP 与网络锁定；复杂 CSS 选择器需真实渲染复核。
 
 ## 3. 审计与最终 bundle
 
 ```bash
+# /app/work/target_element_map.json 内容为 {"旧标题": "title"}。
+# mapped SVG 必须有浏览器；可用 --browser 指定路径，verify 还会重新测量。
+python /skills/weekly-skill/scripts/labelcheck.py measure-svg \
+  --svg /app/output/figure-en.svg --map /app/work/target_element_map.json \
+  --out /app/work/renderer_measurement.json
 python /skills/weekly-skill/scripts/labelcheck.py verify \
   --plan /app/work/label_plan.json --observed /app/work/label_observed.json \
   --out /app/output/label_audit.json

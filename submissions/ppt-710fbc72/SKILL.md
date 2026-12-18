@@ -31,6 +31,8 @@ layout 名称必须精确匹配（忽略大小写），缺失时停止或标 par
 
 每页在 `plan.json` 中写唯一 `id`、页级 `claim`、非空 `sources`、目标 `layout`、正文与 notes；`meta.version` 标识本轮模板适配版本，`meta.max_slides` 限制正文页数。可用 `slide_id`/单用 `evidence` 兼容旧计划。实际 build/adapt/audit 计划还须带与 sources 完全相同的 evidence 镜像，供原 slidetool 生成来源页脚；镜像漂移会验证失败。
 
+模板适配不得丢掉内容锚点。正式论文转 PPT 必须声明 `evidence_requirements.source_content=required`，为 claim/source 写 `page`、`evidence_quote`、必要的显式 `claim_quote`、合法的 `expected_numbers` 和 figure/table 标识；只有路径和页码的旧计划为 `legacy_structure_only`，不能冒充正式内容验收。
+
 另写 `/app/work/layout_map.json`：每页 id → master/layout → title/body/picture/footer placeholder idx。不能让正文落到页脚 placeholder，也不能因某页内容多就任意缩小字号。内容过多优先删减、分页（上限允许时）或改选模板中真实存在的 layout。
 
 ```bash
@@ -38,7 +40,9 @@ python /skills/weekly-skill/scripts/evidence_map.py validate \
   --plan /app/work/plan.json --root /input --out /app/output/evidence_map.json
 ```
 
-该步骤只保证计划结构和来源定位，不证明 master 继承、字体替换、视觉一致或科学内容正确。
+该步骤直接读取 TXT/MD/JSON，PDF 用环境 `pdftotext` 按 form-feed 页边界核对；quote 在空白归一化后精确包含。expected_numbers 仅接受无逗号或合法千分位分组，可带符号/小数/指数；非法期望报 `invalid_number_syntax`，`1,2`、`12,34`、`1,234,56` 不拆成子串误配。`page_mismatch`、`quote_not_found`、`expected_numbers_missing`、`source_unsupported` 独立报告。pdftotext 缺失是 `unexecuted`，claim 为 `unverified`；required evidence 下不能 pass。
+
+锚点全过仅为 `anchors_verified`；完整规范化 claim 必须出现在同页 evidence quote 或显式 claim_quote 才是 `textually_supported`。paraphrase/数字相关但未证明文字包含为 `anchors_verified_semantics_unverified`，部分来源文字支持为 `partially_textually_supported`，其余为 unsupported/unverified；现代可选计划也不能凭无关锚点取得 all_pass=true。improves 对 did not improve 报 `negation_mismatch`。报告及每页显式 `semantic_entailment=unverified`；即使 `textual_support_verified=true` 也不证明语义、科学真实性、master 继承、字体替换、视觉一致或渲染正确。可选 `narrative_checks.page_map` 检查 problem/method/results/limitations/conclusion 的显式页面覆盖和跨页重复 notes，无证据为 partial，不靠标题关键词机械判断叙事。
 
 ## 3. 在真实模板上 build/adapt
 

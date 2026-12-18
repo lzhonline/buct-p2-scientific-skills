@@ -39,13 +39,19 @@ python /skills/weekly-skill/scripts/slidetool.py inspect --pptx /input/start.ppt
 
 `plan.json` 每页使用唯一 `id`、`claim`、非空 `sources`、`notes`，`meta.version` 每轮递增。版本历史记录 `version`、`parent_version`、目标与变更理由；保留 `change_records`。验证器兼容旧计划的 `slide_id` 和 `evidence`。实际交给 slidetool 的计划必须另带与 `sources` 完全相同的 `evidence` 镜像，否则原工具不会生成证据页脚；两字段漂移会验证失败。
 
+若任务声明 required evidence，或本轮涉及正式论文转 PPT，设置 `evidence_requirements.source_content=required`，并在局部编辑前后都保留 `page`、`evidence_quote`、必要的显式 `claim_quote`、合法的 `expected_numbers` 与 figure/table 锚点。不能只更新标题数字而不核对来源；无锚点的旧合成计划只会标 `legacy_structure_only`。
+
 ```bash
 python /skills/weekly-skill/scripts/evidence_map.py validate \
   --plan /app/work/versions/vN/plan.json --root /input \
   --out /app/work/versions/vN/evidence_map.json
 ```
 
-图表更新至少提供一个数据文件定位，如 `results.xlsx#Sheet1!B2:C8` 或 `series.csv#series=treated`。若同时引用论文原图，保留图号。`all_pass` 仅证明计划结构完整，不证明图表实际绑定正确，也不证明科学结论成立。
+图表更新至少提供一个数据文件定位，如 `results.xlsx#Sheet1!B2:C8` 或 `series.csv#series=treated`。若同时引用论文原图，保留图号。内容验证直读 TXT/MD/JSON，PDF 用环境 `pdftotext` 按 form-feed 页边界核对；其他格式声明内容锚点时明确 `source_unsupported`。引文按规范化空白精确包含，数字按完整数值 token 比较。数字仅允许无逗号或合法千分位分组，可带符号/小数/指数；非法期望报 `invalid_number_syntax`，`1,2`、`12,34`、`1,234,56` 不得拆成子串匹配。工具缺失为 `unexecuted`/`unverified`，required evidence 不得 pass。
+
+所有锚点通过只得到 `anchors_verified`；完整规范化 claim 必须包含在同页 evidence quote 或显式 `claim_quote` 中才是 `textually_supported`。paraphrase/仅数字相关为 `anchors_verified_semantics_unverified`，部分来源达到文字包含为 `partially_textually_supported`，其余为 `unsupported`/`unverified`。显式 improves 与 did not improve 冲突报 `negation_mismatch` 并失败。required 及现代可选计划都不能凭无关锚点取得 `all_pass=true`。
+
+报告及每页显式 `semantic_entailment=unverified`；`all_pass`、`source_content_verified` 或 `textual_support_verified` 均不证明语义蕴含、科学结论或图表实际绑定正确。可选 `narrative_checks.page_map` 对 problem/method/results/limitations/conclusion 做显式页面覆盖检查，并检查跨页重复 notes；局部编辑要保留未指名映射，无内容证据为 `partial`，不能靠标题关键词判定叙事质量。
 
 ### 3. 执行局部 build/adapt/edit
 

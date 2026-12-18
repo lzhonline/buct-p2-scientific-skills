@@ -147,6 +147,50 @@ def audit_statistics(tmp):
     fit = stat.anova([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
     assert abs(fit["eta_squared"] - 16.0 / 17.5) < 1e-12
 
+    # Hand-calculated tie-corrected KW: H0=6.25, tie correction=41/42.
+    kw = stat.kruskal_wallis([[1.0, 2.0, 2.0], [3.0, 4.0], [5.0, 6.0, 6.0]], dunn=True)
+    assert abs(kw["H_uncorrected"] - 6.25) < 1e-12
+    assert abs(kw["tie_correction"] - 41.0 / 42.0) < 1e-12
+    assert abs(kw["H"] - 262.5 / 41.0) < 1e-12 and kw["df"] == 2
+    assert abs(kw["epsilon_squared"] - (262.5 / 41.0) / 7.0) < 1e-12
+    pair_p = [pair["p_value"] for pair in kw["dunn_pairwise"]]
+    pair_adjusted = [pair["p_value_holm"] for pair in kw["dunn_pairwise"]]
+    assert all(abs(x - y) < 1e-12 for x, y in zip(pair_adjusted, expected_holm(pair_p)))
+
+    fisher = stat.fisher_exact_2x2([[1, 9], [11, 3]])
+    # Exact rational enumeration gives 0.0027594561852200836.
+    assert abs(fisher["p_value"] - 0.0027594561852200836) < 1e-12
+    assert abs(fisher["odds_ratio"] - 1.0 / 33.0) < 1e-12
+    zero_cell = stat.fisher_exact_2x2([[1, 0], [2, 3]])
+    assert zero_cell["odds_ratio"] is None
+    assert zero_cell["zero_cell_correction"]["applied"]
+    assert zero_cell["zero_cell_correction"]["added_to_each_cell"] == 0.5
+    assert zero_cell["zero_cell_correction"]["corrected_table"] == [[1.5, 0.5], [2.5, 3.5]]
+
+    chi = stat.chi_square_contingency([[10, 20], [30, 40]])
+    assert chi["expected_counts"] == [[12.0, 18.0], [28.0, 42.0]]
+    assert abs(chi["statistic"] - 0.7936507936507936) < 1e-12
+    assert chi["df"] == 1 and abs(chi["cramers_v"] - math.sqrt(chi["statistic"] / 100.0)) < 1e-12
+    small_expected = stat.chi_square_contingency([[1, 2], [3, 4]])
+    assert small_expected["expected_counts_below_5"] == 4 and small_expected["warnings"]
+
+    repeated = stat.repeated_measures_anova([[1, 2, 3], [2, 3, 4], [3, 4, 6], [4, 5, 7]])
+    assert abs(repeated["ss_condition"] - 38.0 / 3.0) < 1e-12
+    assert abs(repeated["ss_error"] - 2.0 / 3.0) < 1e-12
+    assert abs(repeated["statistic"] - 57.0) < 1e-12
+    assert (repeated["df1"], repeated["df2"]) == (2, 6)
+    assert abs(repeated["partial_eta_squared"] - 0.95) < 1e-12
+    boot1 = stat.bootstrap_ci(a, b, statistic="mean_difference", B=200, seed=29)
+    boot2 = stat.bootstrap_ci(a, b, statistic="mean_difference", B=200, seed=29)
+    assert boot1 == boot2 and boot1["B"] == boot1["successful_resamples"] == 200
+    assert boot1["method"].startswith("stratified nonparametric") and boot1["seed"] == 29
+    assert stat.bootstrap_ci(a, b, B=10001)["status"] == "invalid"
+    assert stat.kruskal_wallis([[1.0, float("nan")], [2.0]])["status"] == "invalid_non_finite"
+    assert stat.fisher_exact_2x2([[1, float("inf")], [2, 3]])["status"] == "invalid_non_finite"
+    assert stat.chi_square_contingency([[1, float("nan")], [2, 3]])["status"] == "invalid_non_finite"
+    assert stat.repeated_measures_anova([[1, float("inf")], [2, 3]])["status"] == "invalid_non_finite"
+    assert stat.bootstrap_ci([1.0, float("nan")], b)["status"] == "invalid_non_finite"
+
     source = os.path.join(tmp, "stats.csv")
     write_csv(source, ["id", "group", "value", "pre", "post"], [
         ["1", "A", "1", "1", "2"], ["2", "A", "2", "2", "4"], ["3", "A", "NA", "4", "8"],
@@ -174,7 +218,37 @@ def audit_statistics(tmp):
     with open(os.path.join(out, "statistics.json"), encoding="utf-8") as handle:
         serialized = handle.read()
     assert "NaN" not in serialized and "Infinity" not in serialized
+
+    advanced_source = os.path.join(tmp, "advanced-stats.csv")
+    write_csv(advanced_source, ["subject", "group", "value", "t1", "t2", "t3"], [
+        ["S1", "A", 1, 1, 2, 3], ["S2", "A", 2, 2, 3, 4], ["S3", "A", 2, 3, 4, 6],
+        ["S4", "B", 3, 4, 5, 7], ["S5", "B", 4, 1, 3, 4], ["S6", "C", 5, 2, 4, 5],
+        ["S7", "C", 6, 3, 5, 8], ["S8", "C", 6, 4, 6, "NA"],
+    ])
+    advanced_plan = {"descriptive": [], "tests": [
+        {"name": "kw", "type": "kruskal_wallis", "outcome": "value", "group": "group", "post_hoc": "dunn_holm"},
+        {"name": "fisher", "type": "fisher_exact_2x2", "table": [[1, 9], [11, 3]]},
+        {"name": "chi", "type": "chi_square_contingency", "table": [[10, 20], [30, 40]]},
+        {"name": "rm", "type": "repeated_measures_anova", "subject": "subject", "conditions": ["t1", "t2", "t3"]},
+        {"name": "boot", "type": "welch_t", "outcome": "value", "group": "group", "groups": ["A", "B"],
+         "bootstrap": {"statistic": "hedges_g", "B": 200, "seed": 31}},
+    ]}
+    advanced_out = os.path.join(tmp, "advanced-stats-out")
+    advanced = stat.run_analysis(advanced_source, advanced_plan, advanced_out)
+    assert advanced["tests"][0]["dunn_pairwise"][0]["group1"] == "A"
+    assert advanced["tests"][3]["n_subjects"] == 7
+    assert advanced["tests"][3]["missing_excluded"] == 1
+    assert advanced["tests"][3]["excluded_subjects"] == [{"source_row_1based": 8, "subject": "S8", "reason": "incomplete_subject"}]
+    assert advanced["tests"][4]["bootstrap_ci"]["statistic"] == "hedges_g"
+    assert advanced["tests"][4]["bootstrap_ci"]["B"] == 200
+    assert advanced["multiple_comparison"]["m"] == 5
+    with open(os.path.join(advanced_out, "statistics.json"), encoding="utf-8") as handle:
+        advanced_serialized = handle.read()
+    assert "NaN" not in advanced_serialized and "Infinity" not in advanced_serialized
     return ["known_welch_student_and_ci", "paired_and_zero_variance", "anova_and_rank_effects",
+            "kruskal_wallis_hand_calculation_ties_dunn_holm", "fisher_exact_and_zero_cell_correction",
+            "chi_square_expected_counts_warning_and_cramers_v", "repeated_measures_hand_calculation_complete_subjects",
+            "bootstrap_seed_reproducibility_and_B_cap", "nonfinite_rejection",
             "missing_exclusion_source_rows_units", "duplicate_hints", "independent_Holm_recalculation", "json_no_nan"]
 
 

@@ -58,6 +58,20 @@ python -B /skills/weekly-skill/scripts/slidetool.py inspect \
 }
 ```
 
+上面的简写计划仅演示模板字段，会得到 `legacy_structure_only` warning；正式论文适配必须在顶层加 `"evidence_requirements": {"source_content": "required"}`，并把两个来源及各自 evidence 镜像改为带内容锚点的记录。例如结果页：
+
+```json
+{"source": "paper.pdf", "page": 5, "locator": "PDF p.5, Results, Fig.3",
+ "evidence_quote": "合成响应为 12.5。", "claim_quote": "结果页保留证据来源和可编辑版式",
+ "expected_numbers": [12.5], "figure": "Fig.3"}
+```
+
+`evidence_map` 直读 TXT/MD/JSON，PDF 由环境 pdftotext 提取后按 form-feed 页边界验证；引文规范化空白后精确包含。expected_numbers 仅接受无逗号或合法千分位分组（可带符号/小数/指数），来源 token 同样处理；合法 `1,234` 可匹配 `1234`，`1,2`、`12,34`、`1,234,56` 等非法期望报 `invalid_number_syntax`，不拆成子串误配。错页、缺引文、缺数字、不支持来源分别失败；pdftotext 缺失是 `unexecuted`/`unverified`，required evidence 不得通过。
+
+锚点全过仅为 `anchors_verified`。上例 claim_quote 必须真实存在于同页且完整包含规范化 claim，才为 `textually_supported`；仅 paraphrase/数字相关为 `anchors_verified_semantics_unverified`，部分来源文字支持为 `partially_textually_supported`，其余为 unsupported/unverified。claim improves 对 quote did not improve 报 `negation_mismatch`。即使文字包含，报告与每页仍显式 `semantic_entailment=unverified`，不证明语义蕴含或科学真实性。
+
+如启用 `narrative_checks`，须在 page_map 显式映射 problem/method/results/limitations/conclusion，并保证映射页有内容证据、notes 不跨页重复。当前两页格式示例并未覆盖完整五段叙事，不能凭标题关键词声称 narrative pass；无证据时状态为 partial。
+
 ```bash
 python -B /skills/weekly-skill/scripts/evidence_map.py validate \
   --plan /app/work/plan.json --root /input --out /app/output/evidence_map.json

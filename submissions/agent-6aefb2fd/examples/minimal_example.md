@@ -81,3 +81,29 @@ python /skills/weekly-skill/scripts/verify_contract.py \
 ```
 
 **注意**：`n_rows` 等结果值应以真实运行产生的 `result.json` 为准；上例数值仅用于展示格式。
+
+## 5. 可选：显式多变量 OLS
+
+若任务事先明确要求调整 `x1`、`x2`，把下面对象加入 `case.json`（多表时再指定唯一 `table`）：
+
+```json
+{
+  "multivariate_ols": {
+    "name": "prespecified_model",
+    "outcome": "y",
+    "predictors": ["x1", "x2"],
+    "max_missing_rate": 0.2,
+    "cv_folds": 5,
+    "cv_seed": 7,
+    "solver": "auto"
+  }
+}
+```
+
+重跑同一 `analyze.py` 命令后读取：
+
+- `result.json["results"]["multivariate_regressions"]`：系数/SE、标准化系数、R²/调整 R²、RMSE、VIF、残差诊断、CV 和完整 case 排除；
+- `tables/multivariate_regressions.csv`：可交付的扁平汇总及 JSON 明细列；
+- `report.md` 的“case 显式配置的多变量 OLS”表，含 table/source_file。
+
+没有该配置就不会自动猜 outcome/predictors。精确合成测试使用 `y=1+2*x1+3*x2` 验证系数，同时验证共线/常量/高缺失排除、VIF、CV 重现和 stdlib solver；这只是测试 fixture，不是上述示意数据的输出。当前独立 audit 为 **12/12**。

@@ -5,7 +5,7 @@ description: 科研数据清洗与处理。当任务要求依据数据字典清�
 
 # 科研数据清洗与处理
 
-核心原则是**保留源值语义，不为得到整齐数据而填补或删除真实观测**。`scripts/clean_data.py` 是主脚本；`analyze.py` 仅复用其读取、数值解析与分位数函数，不直接沿用其中默认去重流程。
+核心原则是**保留源值语义，不为得到整齐数据而填补或删除真实观测**。`scripts/clean_data.py` 是主脚本；`analyze.py` 仅复用其读取、数值解析与分位数函数，不直接沿用其中默认去重流程。三份共享 `analyze.py` 保持 byte-identical；其显式 case 多变量 OLS 功能不是清洗步骤，不改变本 Skill 的非填补与重复处理契约。
 
 ## 运行契约
 
@@ -49,4 +49,4 @@ python /skills/weekly-skill/scripts/clean_data.py --self-test
 python /skills/weekly-skill/scripts/verify_contract.py --self-test
 ```
 
-自检仅用临时合成数据，覆盖零值、单位、重复、无填补、报告一致和未知单位。仓库独立审计为 `python -B tests/audit_buct_data.py`。
+自检仅用临时合成数据，覆盖零值、单位、重复、无填补、报告一致和未知单位。仓库独立审计为 `python -B tests/audit_buct_data.py`，当前 cleaning 部分为 8 个 check groups（完整 audit 另有 statistics 13、visualization 2）。

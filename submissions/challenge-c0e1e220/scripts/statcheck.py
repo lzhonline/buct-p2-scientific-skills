@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import statistics
 import sys
 import tempfile
@@ -340,6 +341,337 @@ def anova(groups, confidence=0.95):
     return result
 
 
+def _groups_have_nonfinite(groups):
+    return any(not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value)
+               for group in groups for value in group)
+
+
+def kruskal_wallis(groups, dunn=False):
+    """Kruskal-Wallis H with tie correction and optional Dunn/Holm comparisons.
+
+    ``epsilon_squared = H / (N - 1)``. Dunn p values use the same pooled ranks
+    and tie-corrected variance as the omnibus test, not separate pairwise ranks.
+    The chi-square and normal approximations are explicitly not exact tests.
+    """
+    groups = [list(group) for group in groups]
+    result = {"test": "kruskal_wallis",
+              "method": "Kruskal-Wallis H with tie correction; chi-square approximation",
+              "status": "ok", "H": None, "statistic": None, "df": None, "p_value": None,
+              "epsilon_squared": None, "tie_correction": None, "tie_sum": None,
+              "n": sum(len(group) for group in groups), "group_sizes": [len(group) for group in groups],
+              "dunn_pairwise": [], "dunn_requested": bool(dunn)}
+    if _groups_have_nonfinite(groups):
+        result["status"] = "invalid_non_finite"
+        result["error"] = "Kruskal-Wallis requires only finite numeric observations; no values were imputed."
+        return result
+    k = len(groups)
+    if k < 2 or any(not group for group in groups) or result["n"] <= k:
+        result["status"] = "insufficient_sample"
+        return result
+    combined = [value for group in groups for value in group]
+    ranks = az._ranks(combined)
+    rank_sums, offset = [], 0
+    for group in groups:
+        rank_sums.append(sum(ranks[offset:offset + len(group)]))
+        offset += len(group)
+    n = result["n"]
+    h_uncorrected = 12.0 / (n * (n + 1.0)) * sum(
+        rank_sum ** 2 / len(group) for rank_sum, group in zip(rank_sums, groups)) - 3.0 * (n + 1.0)
+    counts = {}
+    for value in combined:
+        counts[value] = counts.get(value, 0) + 1
+    tie_sum = sum(count ** 3 - count for count in counts.values())
+    correction = 1.0 - tie_sum / float(n ** 3 - n)
+    result.update({"df": k - 1, "tie_sum": tie_sum, "tie_correction": correction,
+                   "H_uncorrected": h_uncorrected})
+    if correction <= 0:
+        result["status"] = "zero_variance"
+        result["note"] = "All observations are tied; tie-corrected H, Dunn z and p values are undefined."
+        return result
+    h = h_uncorrected / correction
+    # Round-off can produce a tiny negative H for pathological floating input.
+    if h < 0 and abs(h) < 1e-12:
+        h = 0.0
+    result.update({"H": h, "statistic": h, "epsilon_squared": h / (n - 1.0),
+                   "p_value": az.p_chi2(h, k - 1) if h >= 0 else None})
+    if min(len(group) for group in groups) < 5:
+        result["small_sample_note"] = "Chi-square/Dunn normal approximations may be inaccurate for small groups; no exact p is claimed."
+    if dunn:
+        rank_means = [rank_sum / len(group) for rank_sum, group in zip(rank_sums, groups)]
+        variance_factor = n * (n + 1.0) / 12.0 - tie_sum / (12.0 * (n - 1.0))
+        for i in range(k):
+            for j in range(i + 1, k):
+                pair = {"group1_index": i, "group2_index": j,
+                        "group1_mean_rank": rank_means[i], "group2_mean_rank": rank_means[j],
+                        "mean_rank_difference": rank_means[i] - rank_means[j],
+                        "z": None, "p_value": None, "p_value_holm": None,
+                        "status": "ok", "method": "Dunn pairwise pooled-rank z with tie correction"}
+                variance = variance_factor * (1.0 / len(groups[i]) + 1.0 / len(groups[j]))
+                if variance <= 0:
+                    pair["status"] = "zero_variance"
+                else:
+                    pair["z"] = pair["mean_rank_difference"] / math.sqrt(variance)
+                    pair["p_value"] = az.p_normal_two_sided(pair["z"])
+                result["dunn_pairwise"].append(pair)
+        valid_pairs = [pair for pair in result["dunn_pairwise"] if pair["p_value"] is not None]
+        adjusted = az.holm([pair["p_value"] for pair in valid_pairs]) if valid_pairs else []
+        for pair, p_adj in zip(valid_pairs, adjusted):
+            pair["p_value_holm"] = p_adj
+            pair["reject_holm_at_0.05"] = p_adj < 0.05
+        result["dunn_multiple_comparison"] = {
+            "method": "Holm-Bonferroni across Dunn pairs within this Kruskal-Wallis test",
+            "m": len(valid_pairs), "undefined_p_values_excluded": len(result["dunn_pairwise"]) - len(valid_pairs)}
+    return result
+
+
+def _validate_count_table(table):
+    if not isinstance(table, (list, tuple)) or len(table) < 2:
+        return "table must be a rectangular list with at least two rows and two columns"
+    if not all(isinstance(row, (list, tuple)) for row in table):
+        return "every table row must be a list"
+    width = len(table[0])
+    if width < 2 or any(len(row) != width for row in table):
+        return "table must be rectangular with at least two columns"
+    for row in table:
+        for value in row:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                return "counts must be finite numbers"
+            if value < 0 or int(value) != value:
+                return "counts must be non-negative integers"
+    return None
+
+
+def fisher_exact_2x2(table):
+    """Two-sided Fisher exact test by summing hypergeometric tables no more probable than observed.
+
+    If any cell is zero, Haldane-Anscombe correction adds 0.5 to every cell for
+    the separately labelled corrected odds ratio. The exact p itself is never
+    corrected. Raw OR is null when its denominator is zero.
+    """
+    result = {"test": "fisher_exact_2x2", "method": "Fisher exact two-sided (probability ordering)",
+              "status": "ok", "p_value": None, "odds_ratio": None,
+              "odds_ratio_corrected": None, "risk_ratio": None, "risk_difference": None,
+              "zero_cell_correction": {"applied": False, "method": None, "added_to_each_cell": 0.0}}
+    error = _validate_count_table(table)
+    if error or len(table) != 2 or len(table[0]) != 2:
+        result["status"] = "invalid_non_finite" if error == "counts must be finite numbers" else "invalid"
+        result["error"] = error or "Fisher exact requires a 2x2 table"
+        return result
+    cells = [[int(value) for value in row] for row in table]
+    a, b = cells[0]
+    c, d = cells[1]
+    result["table"] = cells
+    row1, row2, col1 = a + b, c + d, a + c
+    n = a + b + c + d
+    result["n"] = n
+    if n == 0 or min(row1, row2, col1, b + d) <= 0:
+        result["status"] = "zero_margin"
+        result["error"] = "Fisher exact is not informative with an empty row or column margin."
+        return result
+    if b * c:
+        result["odds_ratio"] = a * d / float(b * c)
+    risk1, risk2 = a / float(row1), c / float(row2)
+    result["risk_difference"] = risk1 - risk2
+    if risk2 > 0:
+        result["risk_ratio"] = risk1 / risk2
+    if 0 in (a, b, c, d):
+        corrected = [value + 0.5 for value in (a, b, c, d)]
+        result["odds_ratio_corrected"] = corrected[0] * corrected[3] / (corrected[1] * corrected[2])
+        corrected_risk1 = corrected[0] / (corrected[0] + corrected[1])
+        corrected_risk2 = corrected[2] / (corrected[2] + corrected[3])
+        result["risk_ratio_corrected"] = corrected_risk1 / corrected_risk2 if corrected_risk2 else None
+        result["zero_cell_correction"] = {
+            "applied": True, "method": "Haldane-Anscombe for effect estimates only; not used for Fisher p",
+            "added_to_each_cell": 0.5, "corrected_table": [corrected[:2], corrected[2:]]}
+
+    low, high = max(0, row1 - (b + d)), min(row1, col1)
+    if high - low + 1 > 1000000:
+        result["status"] = "computational_limit"
+        result["error"] = "More than 1,000,000 conditional tables would be required; exact p was not computed."
+        return result
+    # Probabilities relative to the observed table avoid lgamma cancellation.
+    relative = {a: 1.0}
+    for top_left in range(a, high):
+        bottom_right = row2 - col1 + top_left
+        ratio = ((col1 - top_left) * (row1 - top_left) /
+                 float((top_left + 1) * (bottom_right + 1)))
+        relative[top_left + 1] = relative[top_left] * ratio
+    for top_left in range(a, low, -1):
+        bottom_right = row2 - col1 + top_left
+        ratio = (top_left * bottom_right /
+                 float((col1 - top_left + 1) * (row1 - top_left + 1)))
+        relative[top_left - 1] = relative[top_left] * ratio
+    normalization = sum(relative.values())
+    selected = [value for value in relative.values() if value <= 1.0 + 1e-12]
+    result["p_value"] = min(1.0, sum(selected) / normalization) if normalization > 0 else None
+    result["conditional_tables_in_two_sided_p"] = len(selected)
+    result["conditional_support_size"] = high - low + 1
+    return result
+
+
+def chi_square_contingency(table, yates_correction=False):
+    """Pearson chi-square contingency test with expected-cell diagnostics and Cramer's V."""
+    result = {"test": "chi_square_contingency",
+              "method": "Pearson chi-square contingency test" + (" with Yates continuity correction" if yates_correction else ""),
+              "status": "ok", "statistic": None, "df": None, "p_value": None,
+              "cramers_v": None, "expected_counts": None, "warnings": [],
+              "yates_correction": bool(yates_correction)}
+    error = _validate_count_table(table)
+    if error:
+        result["status"] = "invalid_non_finite" if error == "counts must be finite numbers" else "invalid"
+        result["error"] = error
+        return result
+    cells = [[int(value) for value in row] for row in table]
+    rows, cols = len(cells), len(cells[0])
+    row_totals = [sum(row) for row in cells]
+    col_totals = [sum(cells[i][j] for i in range(rows)) for j in range(cols)]
+    n = sum(row_totals)
+    result.update({"table": cells, "n": n})
+    if n == 0 or any(total == 0 for total in row_totals + col_totals):
+        result["status"] = "zero_margin"
+        result["error"] = "Chi-square expected counts are undefined for empty margins."
+        return result
+    expected = [[row_totals[i] * col_totals[j] / float(n) for j in range(cols)] for i in range(rows)]
+    statistic = 0.0
+    for i in range(rows):
+        for j in range(cols):
+            difference = abs(cells[i][j] - expected[i][j])
+            if yates_correction and rows == 2 and cols == 2:
+                difference = max(0.0, difference - 0.5)
+            statistic += difference ** 2 / expected[i][j]
+    df = (rows - 1) * (cols - 1)
+    small = sum(value < 5 for row in expected for value in row)
+    below_one = sum(value < 1 for row in expected for value in row)
+    if small:
+        result["warnings"].append("%d of %d expected counts are <5; chi-square approximation may be inaccurate." %
+                                  (small, rows * cols))
+    if below_one:
+        result["warnings"].append("%d expected counts are <1; consider exact/design-appropriate inference." % below_one)
+    result.update({"statistic": statistic, "df": df, "p_value": az.p_chi2(statistic, df),
+                   "cramers_v": math.sqrt(statistic / (n * min(rows - 1, cols - 1))),
+                   "expected_counts": expected, "expected_counts_below_5": small,
+                   "expected_counts_below_1": below_one})
+    return result
+
+
+def bootstrap_ci(a, b, statistic="mean_difference", B=2000, seed=0, confidence=0.95, method="percentile"):
+    """Deterministic stratified nonparametric bootstrap for independent-group effects.
+
+    Resampling is within each group with replacement. Percentile intervals use
+    linear interpolation. B is limited to [100, 10000] to prevent accidental
+    excessive computation; degenerate Hedges-g resamples are counted, not hidden.
+    """
+    a, b = list(a), list(b)
+    result = {"test": "bootstrap_ci", "status": "ok", "statistic": statistic,
+              "method": "stratified nonparametric bootstrap percentile CI; resample independently within groups",
+              "interval_method": method, "B": B, "seed": seed, "level": confidence,
+              "observed": None, "lower": None, "upper": None,
+              "successful_resamples": 0, "degenerate_resamples_excluded": 0}
+    if _groups_have_nonfinite([a, b]):
+        result["status"] = "invalid_non_finite"
+        result["error"] = "Bootstrap inputs must be finite numeric observations."
+        return result
+    if statistic not in ("mean_difference", "hedges_g"):
+        result["status"] = "invalid"
+        result["error"] = "statistic must be mean_difference or hedges_g"
+        return result
+    if method != "percentile" or isinstance(B, bool) or not isinstance(B, int) or not 100 <= B <= 10000:
+        result["status"] = "invalid"
+        result["error"] = "method must be percentile and integer B must be between 100 and 10000"
+        return result
+    if isinstance(seed, bool) or not isinstance(seed, int) or not 0 < confidence < 1:
+        result["status"] = "invalid"
+        result["error"] = "seed must be an integer and confidence must be between 0 and 1"
+        return result
+    if len(a) < 2 or len(b) < 2:
+        result["status"] = "insufficient_sample"
+        return result
+    observed = _mean(a) - _mean(b) if statistic == "mean_difference" else hedges_g(a, b)
+    result["observed"] = observed
+    if observed is None or (statistic == "mean_difference" and
+                            statistics.variance(a) == 0 and statistics.variance(b) == 0):
+        result["status"] = "zero_variance"
+        result["note"] = ("Both groups have zero within-group variance; a degenerate bootstrap interval is not inferential."
+                          if statistic == "mean_difference" else
+                          "The requested standardized effect is undefined at zero pooled variance.")
+        return result
+    rng = random.Random(seed)
+    estimates = []
+    for _ in range(B):
+        sample_a = [a[rng.randrange(len(a))] for _ in a]
+        sample_b = [b[rng.randrange(len(b))] for _ in b]
+        estimate = (_mean(sample_a) - _mean(sample_b) if statistic == "mean_difference"
+                    else hedges_g(sample_a, sample_b))
+        if estimate is None or not math.isfinite(estimate):
+            result["degenerate_resamples_excluded"] += 1
+        else:
+            estimates.append(estimate)
+    result["successful_resamples"] = len(estimates)
+    if not estimates:
+        result["status"] = "zero_variance"
+        result["note"] = "Every bootstrap resample was degenerate; no interval is reported."
+        return result
+    estimates.sort()
+    result["lower"] = az.quantile(estimates, (1.0 - confidence) / 2.0)
+    result["upper"] = az.quantile(estimates, 1.0 - (1.0 - confidence) / 2.0)
+    if result["degenerate_resamples_excluded"]:
+        result["status"] = "partial_degenerate_resamples"
+        result["note"] = "Degenerate resamples were excluded and counted; interval uses successful resamples only."
+    if min(len(a), len(b)) < 5:
+        result["small_sample_note"] = "Bootstrap intervals can be unstable in very small samples; resampling does not create information."
+    return result
+
+
+def repeated_measures_anova(measurements):
+    """One-way repeated-measures ANOVA for complete subjects-by-conditions rows.
+
+    Input must be a finite rectangular matrix: rows are subjects and columns are
+    conditions. Missing rows are never imputed here; the plan adapter excludes
+    and counts incomplete subjects before calling this function.
+    """
+    rows = [list(row) for row in measurements]
+    result = {"test": "repeated_measures_anova",
+              "method": "One-way repeated-measures ANOVA; complete subjects, condition within subject",
+              "status": "ok", "statistic": None, "df1": None, "df2": None, "p_value": None,
+              "partial_eta_squared": None, "n_subjects": len(rows),
+              "n_conditions": len(rows[0]) if rows else 0}
+    if not rows or any(len(row) != result["n_conditions"] for row in rows):
+        result["status"] = "invalid"
+        result["error"] = "measurements must be a non-empty rectangular subjects-by-conditions matrix"
+        return result
+    if _groups_have_nonfinite(rows):
+        result["status"] = "invalid_non_finite"
+        result["error"] = "Repeated-measures measurements must all be finite numeric values."
+        return result
+    n, k = len(rows), len(rows[0])
+    if n < 2 or k < 2:
+        result["status"] = "insufficient_sample"
+        return result
+    grand = _mean([value for row in rows for value in row])
+    condition_means = [_mean([row[j] for row in rows]) for j in range(k)]
+    subject_means = [_mean(row) for row in rows]
+    ss_condition = n * sum((value - grand) ** 2 for value in condition_means)
+    ss_subject = k * sum((value - grand) ** 2 for value in subject_means)
+    ss_total = sum((value - grand) ** 2 for row in rows for value in row)
+    ss_error = sum((row[j] - subject_means[i] - condition_means[j] + grand) ** 2
+                   for i, row in enumerate(rows) for j in range(k))
+    df1, df2 = k - 1, (k - 1) * (n - 1)
+    result.update({"df1": df1, "df2": df2, "condition_means": condition_means,
+                   "ss_condition": ss_condition, "ss_subject": ss_subject,
+                   "ss_error": ss_error, "ss_total": ss_total,
+                   "partial_eta_squared": ss_condition / (ss_condition + ss_error)
+                   if ss_condition + ss_error > 0 else None})
+    if ss_error <= 0:
+        result["status"] = "zero_error_variance"
+        result["note"] = "Residual error sum of squares is zero; F and p are undefined rather than infinite."
+        return result
+    statistic = (ss_condition / df1) / (ss_error / df2)
+    result.update({"statistic": statistic, "p_value": az.p_f(statistic, df1, df2)})
+    if n < 3:
+        result["small_sample_note"] = "Only two complete subjects: df are defined but inference is extremely fragile."
+    return result
+
+
 def _is_missing(value, extra_sentinels):
     return az.is_missing(value) or str(value).strip().lower() in extra_sentinels
 
@@ -429,6 +761,79 @@ def _unit(plan, column):
     return variable.get("unit") if isinstance(variable, dict) else None
 
 
+def _planned_contingency(spec, rows, columns, extra_sentinels):
+    """Build a count table from inline counts or two explicitly planned categorical columns."""
+    if "table" in spec:
+        return {"table": spec.get("table"), "source_rows_1based": [],
+                "missing_excluded": 0, "invalid_excluded": 0}
+    row_column, column_column = spec.get("row"), spec.get("column")
+    if row_column not in columns or column_column not in columns:
+        return {"error": "contingency requires inline table or existing row and column categorical fields"}
+    row_levels = spec.get("row_levels") or _group_levels(rows, row_column, extra_sentinels)
+    column_levels = spec.get("column_levels") or _group_levels(rows, column_column, extra_sentinels)
+    row_levels, column_levels = [str(value) for value in row_levels], [str(value) for value in column_levels]
+    if len(row_levels) < 2 or len(column_levels) < 2:
+        return {"error": "contingency requires at least two row and two column levels"}
+    counts = [[0 for _ in column_levels] for _ in row_levels]
+    missing = invalid = 0
+    source_rows = []
+    for index, row in enumerate(rows, start=1):
+        row_value, column_value = row.get(row_column), row.get(column_column)
+        if _is_missing(row_value, extra_sentinels) or _is_missing(column_value, extra_sentinels):
+            missing += 1
+            continue
+        row_label, column_label = str(row_value).strip(), str(column_value).strip()
+        if row_label not in row_levels or column_label not in column_levels:
+            invalid += 1
+            continue
+        counts[row_levels.index(row_label)][column_levels.index(column_label)] += 1
+        source_rows.append(index)
+    return {"table": counts, "row": row_column, "column": column_column,
+            "row_levels": row_levels, "column_levels": column_levels,
+            "source_rows_1based": source_rows, "missing_excluded": missing, "invalid_excluded": invalid}
+
+
+def _planned_repeated_measurements(spec, rows, columns, extra_sentinels):
+    conditions = spec.get("conditions") or spec.get("columns_within")
+    subject = spec.get("subject")
+    if not isinstance(conditions, list) or len(conditions) < 2 or any(column not in columns for column in conditions):
+        return {"error": "repeated_measures_anova requires at least two existing condition columns"}
+    if subject is not None and subject not in columns:
+        return {"error": "subject column not found"}
+    measurements, complete_rows, complete_subjects, excluded = [], [], [], []
+    seen = set()
+    duplicates = []
+    missing = invalid = 0
+    for index, row in enumerate(rows, start=1):
+        subject_value = str(row.get(subject, index)).strip() if subject else str(index)
+        if subject and _is_missing(row.get(subject), extra_sentinels):
+            missing += 1
+            excluded.append({"source_row_1based": index, "reason": "missing_subject"})
+            continue
+        if subject_value in seen:
+            duplicates.append(subject_value)
+        seen.add(subject_value)
+        values = [row.get(column) for column in conditions]
+        if any(_is_missing(value, extra_sentinels) for value in values):
+            missing += 1
+            excluded.append({"source_row_1based": index, "subject": subject_value, "reason": "incomplete_subject"})
+            continue
+        numbers = [az.parse_number(value) for value in values]
+        if any(value is None for value in numbers):
+            invalid += 1
+            excluded.append({"source_row_1based": index, "subject": subject_value, "reason": "invalid_numeric_measurement"})
+            continue
+        measurements.append(numbers)
+        complete_rows.append(index)
+        complete_subjects.append(subject_value)
+    if duplicates:
+        return {"error": "duplicate subject IDs violate one-row-per-subject wide input: %s" % sorted(set(duplicates)),
+                "duplicate_subjects": sorted(set(duplicates)), "excluded_subjects": excluded}
+    return {"measurements": measurements, "conditions": conditions, "subject": subject,
+            "source_rows_1based": complete_rows, "complete_subjects": complete_subjects,
+            "missing_excluded": missing, "invalid_excluded": invalid, "excluded_subjects": excluded}
+
+
 def run_analysis(data_path, plan, out_dir):
     if not isinstance(plan, dict):
         raise StatError("plan JSON must contain an object")
@@ -486,6 +891,34 @@ def run_analysis(data_path, plan, out_dir):
         base = {"plan_index": index, "name": name, "requested_type": kind,
                 "unit": _unit(plan, spec.get("outcome", spec.get("before", spec.get("first", "")))),
                 "missing_excluded": 0, "invalid_excluded": 0, "source_rows_1based": []}
+        if kind in ("fisher_exact", "fisher_exact_2x2", "chi_square", "chi_square_contingency"):
+            planned = _planned_contingency(spec, rows, columns, extra_sentinels)
+            if planned.get("error"):
+                result = {"test": kind, "status": "invalid", "error": planned["error"]}
+            elif kind in ("fisher_exact", "fisher_exact_2x2"):
+                result = fisher_exact_2x2(planned["table"])
+            else:
+                result = chi_square_contingency(planned["table"], bool(spec.get("yates_correction", False)))
+            result = {**base, **{key: value for key, value in planned.items() if key != "table"}, **result}
+            result["interpretation"] = ("Effect estimates and expected-cell warnings must accompany p; associations are not causal."
+                                        if result.get("p_value") is not None else
+                                        "No inferential p value is available; inspect the explicit status and table margins.")
+            tests.append(result)
+            continue
+        if kind in ("repeated_measures_anova", "repeated_anova", "rm_anova"):
+            planned = _planned_repeated_measurements(spec, rows, columns, extra_sentinels)
+            if planned.get("error"):
+                result = {"test": "repeated_measures_anova", "status": "invalid", "error": planned["error"],
+                          "excluded_subjects": planned.get("excluded_subjects", [])}
+            else:
+                result = repeated_measures_anova(planned["measurements"])
+            result = {**base, **{key: value for key, value in planned.items() if key != "measurements"}, **result}
+            result["unit"] = _unit(plan, (spec.get("conditions") or [""])[0])
+            result["interpretation"] = ("Within-subject condition effect; complete subjects only, with exclusions explicitly counted."
+                                        if result.get("p_value") is not None else
+                                        "No repeated-measures p value is available; inspect complete-case and variance status.")
+            tests.append(result)
+            continue
         if kind == "paired_t":
             first = spec.get("before", spec.get("first", spec.get("column1")))
             second = spec.get("after", spec.get("second", spec.get("column2")))
@@ -553,10 +986,36 @@ def run_analysis(data_path, plan, out_dir):
                 result = mann_whitney(raw_groups[0], raw_groups[1])
         elif kind == "anova":
             result = anova(raw_groups, confidence)
+        elif kind in ("kruskal_wallis", "kruskal", "kw"):
+            dunn_option = spec.get("post_hoc", spec.get("dunn", False))
+            if dunn_option not in (False, None, True, "dunn", "dunn_holm"):
+                result = {"test": "kruskal_wallis", "status": "invalid",
+                          "error": "post_hoc must be true, 'dunn', or 'dunn_holm'; no post-hoc method is selected automatically"}
+            else:
+                result = kruskal_wallis(raw_groups, dunn=bool(dunn_option))
+                for pair in result.get("dunn_pairwise", []):
+                    pair["group1"] = levels[pair["group1_index"]]
+                    pair["group2"] = levels[pair["group2_index"]]
         else:
             result = {"test": kind, "status": "invalid",
-                      "error": "supported tests: welch_t, student_t, paired_t, anova, mann_whitney"}
+                      "error": "supported tests: welch_t, student_t, paired_t, anova, mann_whitney, kruskal_wallis, fisher_exact_2x2, chi_square_contingency, repeated_measures_anova"}
         result = {**base, **result}
+        bootstrap = spec.get("bootstrap", spec.get("bootstrap_ci"))
+        if bootstrap is not None:
+            if kind not in ("welch_t", "student_t") or len(raw_groups) != 2:
+                result["bootstrap_ci"] = {"status": "invalid", "error": "bootstrap is supported only for a planned independent two-group t test"}
+            else:
+                if bootstrap is True:
+                    bootstrap = {}
+                if not isinstance(bootstrap, dict):
+                    result["bootstrap_ci"] = {"status": "invalid", "error": "bootstrap must be an object or true"}
+                else:
+                    result["bootstrap_ci"] = bootstrap_ci(
+                        raw_groups[0], raw_groups[1], statistic=bootstrap.get("statistic", "mean_difference"),
+                        B=bootstrap.get("B", 2000), seed=bootstrap.get("seed", 0),
+                        confidence=float(bootstrap.get("confidence_level", confidence)),
+                        method=bootstrap.get("method", "percentile"))
+        result = _round_free_json(result)
         if result.get("p_value") is not None:
             result["interpretation"] = "Report effect size, interval and diagnostics together; this p value is not proof."
         else:
@@ -588,8 +1047,19 @@ def run_analysis(data_path, plan, out_dir):
         warnings.append("One or more requested tests are invalid, insufficient, or zero-variance; null p values are intentional.")
     if any(test.get("test") == "mann_whitney" and test.get("small_sample_note") for test in tests):
         warnings.append("Small-sample Mann-Whitney p values use a normal approximation, not an exact permutation distribution.")
+    if any(test.get("test") == "kruskal_wallis" and test.get("small_sample_note") for test in tests):
+        warnings.append("Small-group Kruskal-Wallis/Dunn p values use chi-square/normal approximations, not exact permutation distributions.")
+    for test in tests:
+        for warning in test.get("warnings") or []:
+            warnings.append("%s: %s" % (test.get("name"), warning))
+        if test.get("zero_cell_correction", {}).get("applied"):
+            warnings.append("%s: zero cells triggered the separately reported +0.5 effect-estimate correction; Fisher p used original counts." % test.get("name"))
+        bootstrap = test.get("bootstrap_ci") or {}
+        if bootstrap and bootstrap.get("status") != "ok":
+            warnings.append("%s: bootstrap status=%s; inspect statistics.json." % (test.get("name"), bootstrap.get("status")))
     status = "partial" if not rows or any(item.get("status") in ("invalid", "empty") for item in descriptive) or any(
-        test.get("status") != "ok" for test in tests) else "success"
+        test.get("status") != "ok" or (test.get("bootstrap_ci") and test["bootstrap_ci"].get("status") != "ok")
+        for test in tests) else "success"
     result = {
         "status": status,
         "input": {"file": os.path.basename(data_path), "sha256": sha256_file(data_path),
@@ -633,22 +1103,41 @@ def build_report(result):
             _fmt(item.get(key)) for key in ("column", "group", "unit", "n", "mean", "sd", "median", "q1", "q3",
                                              "missing_excluded", "invalid_excluded", "status")))
     lines.extend(["", "## 计划检验与 Holm 校正", "",
-                  "| 名称 | 方法 | 状态 | n/组 | 统计量 | df | p | Holm p | 均值差 | 95%或其他水平CI | Hedges g | eta² | rank-biserial |",
-                  "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"])
+                  "| 名称 | 方法 | 状态 | n/组 | 统计量 | df | p | Holm p | 均值差 | t/bootstrap CI | 效应量 |",
+                  "|---|---|---|---|---|---:|---:|---:|---:|---:|---:|"])
     for test in result["tests"]:
         groups = "; ".join("%s:n=%s" % (group.get("label"), group.get("n")) for group in test.get("groups", []))
         if test.get("test") == "paired_t":
             groups = "pairs=%s" % test.get("n_pairs")
+        elif test.get("test") == "repeated_measures_anova":
+            groups = "subjects=%s; conditions=%s" % (test.get("n_subjects"), test.get("n_conditions"))
+        elif test.get("test") in ("fisher_exact_2x2", "chi_square_contingency"):
+            groups = "n=%s" % test.get("n")
         ci = test.get("mean_difference_ci") or {}
         ci_text = "[%s, %s] (level=%s)" % (_fmt(ci.get("lower")), _fmt(ci.get("upper")), _fmt(ci.get("level"))) if ci else "NA"
+        bootstrap = test.get("bootstrap_ci") or {}
+        if bootstrap:
+            ci_text += "; bootstrap %s [%s, %s] (B=%s, seed=%s, status=%s)" % (
+                bootstrap.get("statistic"), _fmt(bootstrap.get("lower")), _fmt(bootstrap.get("upper")),
+                bootstrap.get("B"), bootstrap.get("seed"), bootstrap.get("status"))
         df = test.get("df", ",".join(_fmt(test.get(k)) for k in ("df1", "df2")) if test.get("df1") is not None else None)
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % tuple(_fmt(v) for v in (
+        effects = []
+        for key in ("hedges_g", "eta_squared", "epsilon_squared", "partial_eta_squared", "rank_biserial",
+                    "odds_ratio", "odds_ratio_corrected", "risk_ratio", "risk_difference", "cramers_v"):
+            if test.get(key) is not None:
+                effects.append("%s=%s" % (key, _fmt(test.get(key))))
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % tuple(_fmt(v) for v in (
             test.get("name"), test.get("method", test.get("test")), test.get("status"), groups,
             test.get("statistic"), df, test.get("p_value"), test.get("p_value_holm"), test.get("mean_difference"),
-            ci_text, test.get("hedges_g"), test.get("eta_squared"), test.get("rank_biserial"))))
+            ci_text, "; ".join(effects) or None)))
         lines.append("\n> %s：%s 缺失排除=%s，非法排除=%s；诊断详见 `statistics.json`。" %
                      (test.get("name"), test.get("interpretation", test.get("error", "")),
                       test.get("missing_excluded"), test.get("invalid_excluded")))
+        if test.get("dunn_pairwise"):
+            lines.extend(["", "| Dunn 组1 | Dunn 组2 | 平均秩差 | z | p | Holm p | 状态 |", "|---|---|---:|---:|---:|---:|---|"])
+            for pair in test["dunn_pairwise"]:
+                lines.append("| %s | %s | %s | %s | %s | %s | %s |" % tuple(_fmt(pair.get(key)) for key in (
+                    "group1", "group2", "mean_rank_difference", "z", "p_value", "p_value_holm", "status")))
     lines.extend(["", "## 重复记录提示", "", "```json", json.dumps(result["duplicate_records"], ensure_ascii=False, indent=2),
                   "```", "", "## 不确定性", ""])
     lines.extend("- %s" % warning for warning in result["warnings"])
@@ -674,6 +1163,25 @@ def _self_test():
     assert mw["u1"] == 0 and mw["rank_biserial"] == -1
     an = anova([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
     assert an["status"] == "ok" and abs(an["eta_squared"] - 16.0 / 17.5) < 1e-12
+    kw = kruskal_wallis([[1.0, 2.0, 2.0], [3.0, 4.0], [5.0, 6.0, 6.0]], dunn=True)
+    assert abs(kw["H"] - 262.5 / 41.0) < 1e-12 and kw["df"] == 2
+    assert len(kw["dunn_pairwise"]) == 3 and all(pair["p_value_holm"] is not None for pair in kw["dunn_pairwise"])
+    fisher = fisher_exact_2x2([[1, 9], [11, 3]])
+    assert abs(fisher["p_value"] - 0.0027594561852200836) < 1e-12
+    assert abs(fisher["odds_ratio"] - 1.0 / 33.0) < 1e-12
+    corrected = fisher_exact_2x2([[1, 0], [2, 3]])
+    assert corrected["odds_ratio"] is None and corrected["zero_cell_correction"]["applied"]
+    chi = chi_square_contingency([[10, 20], [30, 40]])
+    assert abs(chi["statistic"] - 0.7936507936507936) < 1e-12
+    assert chi_square_contingency([[1, 2], [3, 4]])["warnings"]
+    repeated = repeated_measures_anova([[1, 2, 3], [2, 3, 4], [3, 4, 6], [4, 5, 7]])
+    assert repeated["status"] == "ok" and (repeated["df1"], repeated["df2"]) == (2, 6)
+    boot1 = bootstrap_ci(a, b, B=200, seed=19)
+    boot2 = bootstrap_ci(a, b, B=200, seed=19)
+    assert boot1 == boot2 and boot1["successful_resamples"] == 200
+    assert kruskal_wallis([[1.0, float("nan")], [2.0]])["status"] == "invalid_non_finite"
+    assert fisher_exact_2x2([[1, float("inf")], [2, 3]])["status"] == "invalid_non_finite"
+    assert repeated_measures_anova([[1, float("nan")], [2, 3]])["status"] == "invalid_non_finite"
     with tempfile.TemporaryDirectory(prefix="statcheck_selftest_") as tmp:
         source = os.path.join(tmp, "synthetic.csv")
         with open(source, "w", encoding="utf-8", newline="") as handle:
@@ -694,8 +1202,29 @@ def _self_test():
         with open(os.path.join(tmp, "out", "statistics.json"), encoding="utf-8") as handle:
             text = handle.read()
         assert "NaN" not in text and "Infinity" not in text
+        advanced_source = os.path.join(tmp, "advanced.csv")
+        with open(advanced_source, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["subject", "group", "value", "t1", "t2", "t3"])
+            writer.writerows([["S1", "A", 1, 1, 2, 3], ["S2", "A", 2, 2, 3, 4],
+                              ["S3", "A", 2, 3, 4, 6], ["S4", "B", 3, 4, 5, 7],
+                              ["S5", "B", 4, 1, 3, 4], ["S6", "C", 5, 2, 4, 5],
+                              ["S7", "C", 6, 3, 5, 8], ["S8", "C", 6, 4, 6, 9]])
+        advanced_plan = {"descriptive": [], "tests": [
+            {"name": "kw", "type": "kruskal_wallis", "outcome": "value", "group": "group", "post_hoc": "dunn_holm"},
+            {"name": "fisher", "type": "fisher_exact_2x2", "table": [[1, 9], [11, 3]]},
+            {"name": "chi", "type": "chi_square_contingency", "table": [[10, 20], [30, 40]]},
+            {"name": "rm", "type": "repeated_measures_anova", "subject": "subject", "conditions": ["t1", "t2", "t3"]},
+            {"name": "boot", "type": "welch_t", "outcome": "value", "group": "group", "groups": ["A", "B"],
+             "bootstrap": {"statistic": "mean_difference", "B": 200, "seed": 19}}]}
+        advanced = run_analysis(advanced_source, advanced_plan, os.path.join(tmp, "advanced-out"))
+        assert advanced["tests"][0]["dunn_pairwise"][0]["group1"] == "A"
+        assert advanced["tests"][3]["n_subjects"] == 8
+        assert advanced["tests"][4]["bootstrap_ci"]["seed"] == 19
+        assert advanced["multiple_comparison"]["m"] == 5
         print(json.dumps({"ok": True, "checks": ["known_welch_student", "paired", "Holm", "zero_variance",
-                          "mann_whitney_anova", "missing_exclusion", "json_no_nan"]}, ensure_ascii=False))
+                          "mann_whitney_anova", "kruskal_wallis_dunn", "fisher_chi_square", "repeated_measures",
+                          "bootstrap_reproducibility", "nonfinite_rejection", "missing_exclusion", "json_no_nan"]}, ensure_ascii=False))
     return 0
 
 

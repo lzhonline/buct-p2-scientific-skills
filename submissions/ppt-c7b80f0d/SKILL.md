@@ -37,6 +37,8 @@ python /skills/weekly-skill/scripts/slidetool.py inspect --pptx /input/template.
 
 随后写 `plan.json`。每页必须有稳定且唯一的 `id`、结论式标题、单一 `claim`、非空 `sources`、不复读正文的 `notes`；`meta.version` 记录计划版本，`meta.max_slides` 记录硬上限。为让原 slidetool 生成来源页脚，运行 build/adapt/audit 的计划还须把同一数组镜像到 `evidence`；两字段同时存在但内容不同会被 evidence_map 拒绝。仅做计划预检时可单用 `sources` 或旧字段 `evidence`。
 
+正式论文转 PPT 还必须声明 `"evidence_requirements": {"source_content": "required"}`，并给每个 claim 提供真实内容锚点：`page`（或 locator 中的 PDF 页码）、逐字 `evidence_quote`/`quote`、必要的显式 `claim_quote`、合法的 `expected_numbers` 以及 `figure`/`table` 标识。只有页码或文件路径不构成内容支持；旧合成计划可保留 `legacy_structure_only` 警告，但不能作为正式论文证据验收。
+
 ### 3. 验证页级证据映射
 
 ```bash
@@ -44,14 +46,18 @@ python /skills/weekly-skill/scripts/evidence_map.py validate \
   --plan /app/work/plan.json --root /input --out /app/output/evidence_map.json
 ```
 
+脚本直接读取 TXT/MD/JSON；PDF 用环境 `pdftotext` 的 form-feed 页边界逐页核对。引文在规范化空白后必须精确包含；expected_numbers 仅接受无逗号或合法千分位分组（可带符号/小数/指数），非法期望报 `invalid_number_syntax`，`1,2`、`12,34`、`1,234,56` 不拆成子串误配。`page_mismatch`、`quote_not_found`、`expected_numbers_missing` 与 `source_unsupported` 分开报告。缺少 pdftotext 时状态为 `unexecuted`、claim 为 `unverified`；required evidence 因此令 `all_pass=false`，可选验证则为 honest `partial`，都不能声称内容通过。
+
+所有锚点通过仅为 `anchors_verified`；完整规范化 claim 必须出现在同页 evidence quote 或显式 claim_quote 中才为 `textually_supported`。paraphrase/数字相关但未证明文字包含为 `anchors_verified_semantics_unverified`，部分来源文字支持为 `partially_textually_supported`，其余为 unsupported/unverified。显式 improves 对 did not improve 报 `negation_mismatch` 并失败。required 及现代可选计划均不能凭无关锚点取得 all_pass=true。可选 `narrative_checks.page_map` 必须显式映射 problem/method/results/limitations/conclusion；同时检查跨页重复 notes。标题关键词不会自动算叙事覆盖，无已验证证据时叙事为 `partial`。
+
 逐页人工核对脚本无法判断的事项：
 
-1. `claim` 是否真由所引图/表/文字支持，相关是否被误写为因果；
-2. 数值、单位、样本量、比较组、误差线是否与原文一致；
-3. 引用定位是否指向实际证据，而不是只指向论文首页；
+1. 文本锚点虽存在，完整 `claim` 是否被原文公平支持，相关是否被误写为因果；
+2. 数值单位、样本量、比较组、误差线与语义是否符合原文；
+3. 引用是否只截取有利片段，是否漏掉反例；
 4. 每页是否能回答“若删掉此页，主线哪里断裂”。
 
-`all_pass=true` 只表示结构和文件定位通过，不表示科学内容已证实。脚本也不会阅读 PDF 验证引文。
+`source_content_verified=true` 只证明声明锚点通过，`textual_support_verified=true` 只证明同页文字包含。报告和每页显式 `semantic_entailment=unverified`，`scientific_content_verified` 永远为 `false`；证据验证不证明语义蕴含、科学结论真实性或渲染质量。
 
 ### 4. 图像来源与示意图边界
 

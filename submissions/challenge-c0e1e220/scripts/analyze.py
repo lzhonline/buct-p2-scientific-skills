@@ -266,21 +266,24 @@ def anova(groups):
 
 
 def ols(x, y):
+    """Simple OLS evaluated about the observed means, never at a large x offset."""
     pairs = [(a, b) for a, b in zip(x, y) if a is not None and b is not None]
     n = len(pairs)
-    if n < 3:
+    if n < 3 or any(not math.isfinite(float(a)) or not math.isfinite(float(b)) for a, b in pairs):
         return None
-    xs = [p[0] for p in pairs]
-    ys = [p[1] for p in pairs]
-    mx, my = mean(xs), mean(ys)
-    sxx = sum((a - mx) ** 2 for a in xs)
-    syy = sum((b - my) ** 2 for b in ys)
-    sxy = sum((a - mx) * (b - my) for a, b in pairs)
-    if sxx == 0:
+    xs = [float(p[0]) for p in pairs]
+    ys = [float(p[1]) for p in pairs]
+    mx, my = math.fsum(xs) / n, math.fsum(ys) / n
+    dx, dy = [a - mx for a in xs], [b - my for b in ys]
+    sxx = math.fsum(value * value for value in dx)
+    syy = math.fsum(value * value for value in dy)
+    sxy = math.fsum(a * b for a, b in zip(dx, dy))
+    if not math.isfinite(sxx) or sxx <= 0:
         return None
     slope = sxy / sxx
     intercept = my - slope * mx
-    ssres = sum((b - (intercept + slope * a)) ** 2 for a, b in pairs)
+    # Evaluating my+slope*(x-mx) avoids catastrophic intercept cancellation.
+    ssres = math.fsum((b - (my + slope * (a - mx))) ** 2 for a, b in pairs)
     r2 = 1.0 - ssres / syy if syy > 0 else float("nan")
     if ssres == 0:
         se_slope = 0.0
@@ -457,7 +460,7 @@ def load_csv_like(path, header=None):
     lines = text.splitlines()
     sample = "\n".join(lines[:20])
     delim = sniff_delimiter(sample) if sample else ","
-    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim, strict=True))
     table = _matrix_to_table(rows, header=header)
     table.update({"encoding": enc, "delimiter": delim})
     return table
@@ -842,6 +845,512 @@ def regressions(cleaned, corr, limit=5):
     return out
 
 
+# ----------------------------------------------------------------------------- multivariate OLS
+def _finite_tree(value):
+    """Convert non-finite values in new multivariate results to explicit JSON null."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _finite_tree(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_tree(item) for item in value]
+    return value
+
+
+RANK_TOLERANCE = 1e-12
+
+
+def _matrix_rank(matrix, tolerance=RANK_TOLERANCE):
+    """Column-scaled pivoted Gaussian rank; reject pivots <= ``tolerance``.
+
+    Callers pass the same centered/scaled predictor design used for fitting, so
+    offsets and units cannot change the collinearity decision.
+    """
+    if not matrix or not matrix[0]:
+        return 0
+    a = [list(map(float, row)) for row in matrix]
+    rows, cols = len(a), len(a[0])
+    if any(len(row) != cols for row in a) or any(not math.isfinite(value) for row in a for value in row):
+        raise ValueError("rank design must be rectangular and contain only finite values")
+    scales = [max(abs(a[i][j]) for i in range(rows)) for j in range(cols)]
+    for j in range(cols):
+        if scales[j] == 0:
+            continue
+        for i in range(rows):
+            a[i][j] /= scales[j]
+    rank = 0
+    for column in range(cols):
+        pivot = max(range(rank, rows), key=lambda i: abs(a[i][column]), default=rank)
+        if rank >= rows or abs(a[pivot][column]) <= tolerance:
+            continue
+        a[rank], a[pivot] = a[pivot], a[rank]
+        pivot_value = a[rank][column]
+        for i in range(rank + 1, rows):
+            factor = a[i][column] / pivot_value
+            if factor == 0:
+                continue
+            for j in range(column, cols):
+                a[i][j] -= factor * a[rank][j]
+        rank += 1
+        if rank == rows:
+            break
+    return rank
+
+
+def _gaussian_solve(matrix, vector):
+    """Solve a small dense system with scaled partial pivoting (stdlib fallback)."""
+    a = [list(map(float, row)) + [float(value)] for row, value in zip(matrix, vector)]
+    n = len(a)
+    for i, row in enumerate(a):
+        scale = max(abs(value) for value in row[:-1])
+        if scale == 0:
+            raise ValueError("singular design matrix")
+        for j in range(n + 1):
+            row[j] /= scale
+    for column in range(n):
+        pivot = max(range(column, n), key=lambda i: abs(a[i][column]))
+        if abs(a[pivot][column]) <= RANK_TOLERANCE:
+            raise ValueError("singular or numerically rank-deficient design matrix (pivot tolerance %g)" % RANK_TOLERANCE)
+        a[column], a[pivot] = a[pivot], a[column]
+        for i in range(column + 1, n):
+            factor = a[i][column] / a[column][column]
+            for j in range(column, n + 1):
+                a[i][j] -= factor * a[column][j]
+    solution = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        solution[i] = (a[i][n] - math.fsum(a[i][j] * solution[j] for j in range(i + 1, n))) / a[i][i]
+    return solution
+
+
+def _least_squares(design, outcome, solver="auto"):
+    """Return coefficients and (X'X)^-1 for a finite, full-rank scaled design."""
+    if solver not in ("auto", "numpy", "stdlib"):
+        raise ValueError("solver must be auto, numpy, or stdlib")
+    if not design or not outcome or len(design) != len(outcome) or not design[0]:
+        raise ValueError("least-squares design and outcome must be non-empty and have equal lengths")
+    width = len(design[0])
+    if any(len(row) != width for row in design):
+        raise ValueError("least-squares design must be rectangular")
+    design = [[float(value) for value in row] for row in design]
+    outcome = [float(value) for value in outcome]
+    if any(not math.isfinite(value) for row in design for value in row) or any(not math.isfinite(value) for value in outcome):
+        raise ValueError("least-squares design and outcome must contain only finite values")
+    np = None
+    if solver in ("auto", "numpy"):
+        try:
+            import numpy as np  # type: ignore
+        except Exception:
+            if solver == "numpy":
+                raise RuntimeError("NumPy solver explicitly requested but unavailable") from None
+    if np is not None:
+        x = np.asarray(design, dtype=float)
+        y = np.asarray(outcome, dtype=float)
+        beta = np.linalg.lstsq(x, y, rcond=None)[0]
+        inverse = np.linalg.solve(x.T @ x, np.eye(width))
+        return [float(value) for value in beta], [[float(value) for value in row] for row in inverse], "numpy.linalg.lstsq"
+    xtx = [[math.fsum(row[i] * row[j] for row in design) for j in range(width)]
+           for i in range(width)]
+    xty = [math.fsum(row[i] * value for row, value in zip(design, outcome)) for i in range(width)]
+    beta = _gaussian_solve(xtx, xty)
+    inverse = []
+    for j in range(width):
+        unit = [1.0 if i == j else 0.0 for i in range(width)]
+        inverse.append(_gaussian_solve(xtx, unit))
+    # The loops above produce columns; transpose to a conventional inverse matrix.
+    inverse = [[inverse[j][i] for j in range(width)] for i in range(width)]
+    return beta, inverse, "stdlib Gaussian elimination on normal equations (scaled partial pivoting)"
+
+
+def _column_center_scale(values):
+    """RMS scale about the mean, computed without avoidable squared-overflow."""
+    values = [float(value) for value in values]
+    if not values or any(not math.isfinite(value) for value in values):
+        raise ValueError("predictor must be non-empty and finite")
+    try:
+        center = math.fsum(values) / len(values)
+    except OverflowError:
+        raise ValueError("predictor center is not finite") from None
+    deviations = [value - center for value in values]
+    if not math.isfinite(center) or any(not math.isfinite(value) for value in deviations):
+        raise ValueError("predictor centering produced a non-finite value")
+    max_deviation = max(map(abs, deviations))
+    if max_deviation == 0:
+        raise ValueError("predictor has zero scale")
+    scale = max_deviation * math.sqrt(math.fsum((value / max_deviation) ** 2 for value in deviations) / len(values))
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError("predictor has zero or non-finite scale")
+    return center, scale
+
+
+def _center_scale_predictors(raw_x):
+    """Center/scale every predictor for the actual fit, not merely for rank."""
+    if not raw_x or not raw_x[0]:
+        raise ValueError("predictor matrix must be non-empty")
+    width = len(raw_x[0])
+    if any(len(row) != width for row in raw_x):
+        raise ValueError("predictor matrix must be rectangular")
+    centers, scales = [], []
+    for j in range(width):
+        center, scale = _column_center_scale([row[j] for row in raw_x])
+        centers.append(center)
+        scales.append(scale)
+    return _apply_predictor_scaling(raw_x, centers, scales), centers, scales
+
+
+def _apply_predictor_scaling(raw_x, centers, scales):
+    """Apply previously estimated training parameters without refitting them."""
+    if not raw_x or len(centers) != len(scales) or not centers:
+        raise ValueError("predictor matrix and center/scale parameters must be non-empty")
+    if any(len(row) != len(centers) for row in raw_x):
+        raise ValueError("predictor matrix width does not match center/scale parameters")
+    if any(not math.isfinite(value) or value <= 0 for value in scales) or any(not math.isfinite(value) for value in centers):
+        raise ValueError("center/scale parameters must be finite and scales strictly positive")
+    scaled = []
+    for row in raw_x:
+        transformed = [(float(value) - center) / scale for value, center, scale in zip(row, centers, scales)]
+        if any(not math.isfinite(value) for value in transformed):
+            raise ValueError("predictor scaling produced a non-finite value")
+        scaled.append(transformed)
+    return scaled
+
+
+def _fit_scaled_ols(raw_x, outcome, solver):
+    """Fit [1, (x-center)/scale] and retain everything needed for unit reversal."""
+    scaled_x, centers, scales = _center_scale_predictors(raw_x)
+    design = [[1.0] + row for row in scaled_x]
+    rank = _matrix_rank(design)
+    if rank < len(design[0]):
+        raise ValueError("centered/scaled training design is rank deficient at tolerance %g" % RANK_TOLERANCE)
+    beta, inverse, used_solver = _least_squares(design, outcome, solver)
+    fitted = [math.fsum(beta[j] * row[j] for j in range(len(beta))) for row in design]
+    return {"beta_scaled": beta, "inverse_scaled": inverse, "solver": used_solver,
+            "centers": centers, "scales": scales, "scaled_design": design, "fitted": fitted}
+
+
+def _original_unit_coefficients(beta_scaled, inverse_scaled, centers, scales):
+    """Apply beta_original=T beta_scaled and (X'X)^-1_original=T (...)T'."""
+    p = len(centers)
+    transform = [[0.0] * (p + 1) for _ in range(p + 1)]
+    transform[0][0] = 1.0
+    for j in range(p):
+        transform[0][j + 1] = -centers[j] / scales[j]
+        transform[j + 1][j + 1] = 1.0 / scales[j]
+    beta = [math.fsum(transform[i][k] * beta_scaled[k] for k in range(p + 1)) for i in range(p + 1)]
+    intermediate = [[math.fsum(transform[i][k] * inverse_scaled[k][j] for k in range(p + 1))
+                     for j in range(p + 1)] for i in range(p + 1)]
+    inverse = [[math.fsum(intermediate[i][k] * transform[j][k] for k in range(p + 1))
+                for j in range(p + 1)] for i in range(p + 1)]
+    return beta, inverse
+
+
+def _independent_predictor_columns(design_without_intercept, names, tolerance=RANK_TOLERANCE):
+    scaled, _centers, _scales = _center_scale_predictors(design_without_intercept)
+    kept_indices, dropped = [], []
+    current = [[1.0] for _ in scaled]
+    current_rank = _matrix_rank(current, tolerance)
+    for index, name in enumerate(names):
+        candidate = [current[i] + [scaled[i][index]] for i in range(len(current))]
+        candidate_rank = _matrix_rank(candidate, tolerance)
+        if candidate_rank == current_rank:
+            dropped.append({"predictor": name, "reason": "collinear_with_earlier_predictors",
+                            "rank_tolerance": tolerance})
+        else:
+            kept_indices.append(index)
+            current, current_rank = candidate, candidate_rank
+    return kept_indices, dropped
+
+
+def _deterministic_kfold_cv(design, outcome, predictor_names, k, seed, solver):
+    """Seeded out-of-fold predictions with training-fold-only center/scale."""
+    import random
+    n, p = len(outcome), len(predictor_names)
+    result = {"method": "deterministic shuffled K-fold OLS; same preselected predictors in every fold",
+              "preprocessing": "each fold centers and RMS-scales predictors on its training rows only, then applies those parameters to validation rows",
+              "rank_tolerance": RANK_TOLERANCE,
+              "k": k, "seed": seed, "status": "ok", "folds": [],
+              "r2": None, "rmse": None, "mean_fold_r2": None, "mean_fold_rmse": None,
+              "r2_definition": "pooled out-of-fold 1-SSE/SST around the full-sample outcome mean",
+              "rmse_definition": "sqrt(pooled out-of-fold SSE/n)"}
+    if k in (None, False, 0):
+        result.update({"status": "unexecuted_disabled", "reason": "cv_folds was explicitly disabled"})
+        return result
+    if isinstance(k, bool) or not isinstance(k, int) or not 2 <= k <= 20 or k > n:
+        result.update({"status": "invalid_configuration", "reason": "cv_folds must be an integer in [2,min(20,n)]"})
+        return result
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        result.update({"status": "invalid_configuration", "reason": "cv_seed must be an integer"})
+        return result
+    if len(design) != n or any(len(row) != p + 1 for row in design):
+        result.update({"status": "invalid_configuration", "reason": "design must have one intercept plus each predictor per outcome"})
+        return result
+    indices = list(range(n))
+    random.Random(seed).shuffle(indices)
+    fold_indices = [indices[i::k] for i in range(k)]
+    if any(n - len(test) <= p + 2 for test in fold_indices):
+        result.update({"status": "unexecuted_insufficient_training_sample",
+                       "reason": "every training fold must satisfy n_train>p+2"})
+        return result
+    all_test_indices, all_predictions = [], []
+    fold_r2_values, fold_rmse_values = [], []
+    for number, test in enumerate(fold_indices, start=1):
+        test_set = set(test)
+        train = [i for i in range(n) if i not in test_set]
+        fold = {"fold": number, "n_train": len(train), "n_test": len(test),
+                "test_indices_0based": test, "status": "ok", "r2": None, "rmse": None}
+        try:
+            train_x = [design[i][1:] for i in train]
+            fit = _fit_scaled_ols(train_x, [outcome[i] for i in train], solver)
+            centers, scales = fit["centers"], fit["scales"]
+            fold["preprocessing"] = {"estimated_on": "training fold only",
+                                     "centers": dict(zip(predictor_names, centers)),
+                                     "scales": dict(zip(predictor_names, scales))}
+            test_scaled = _apply_predictor_scaling([design[i][1:] for i in test], centers, scales)
+            beta = fit["beta_scaled"]
+            predictions = [beta[0] + math.fsum(beta[j + 1] * row[j] for j in range(p)) for row in test_scaled]
+            errors = [outcome[i] - prediction for i, prediction in zip(test, predictions)]
+            sse = math.fsum(error ** 2 for error in errors)
+            test_mean = math.fsum(outcome[i] for i in test) / len(test)
+            sst = math.fsum((outcome[i] - test_mean) ** 2 for i in test)
+            fold.update({"r2": 1.0 - sse / sst if sst > 0 else None,
+                         "rmse": math.sqrt(sse / len(test)), "solver": fit["solver"]})
+            if sst > 0:
+                fold_r2_values.append(fold["r2"])
+            fold_rmse_values.append(fold["rmse"])
+            all_test_indices.extend(test)
+            all_predictions.extend(predictions)
+        except Exception as exc:
+            fold.update({"status": "unexecuted", "error": str(exc)})
+        result["folds"].append(fold)
+    result["mean_fold_r2"] = mean(fold_r2_values) if fold_r2_values else None
+    result["mean_fold_rmse"] = mean(fold_rmse_values) if fold_rmse_values else None
+    if len(all_test_indices) != n:
+        result["status"] = "partial"
+        result["reason"] = "one or more folds failed; pooled CV metrics are not fabricated"
+        return result
+    errors = [outcome[i] - prediction for i, prediction in zip(all_test_indices, all_predictions)]
+    sse = math.fsum(error ** 2 for error in errors)
+    outcome_mean = math.fsum(outcome) / n
+    sst = math.fsum((value - outcome_mean) ** 2 for value in outcome)
+    result["r2"] = 1.0 - sse / sst if sst > 0 else None
+    result["rmse"] = math.sqrt(sse / n)
+    return result
+
+
+def _residual_diagnostics(residuals, fitted):
+    n = len(residuals)
+    result = {"n": n, "mean": mean(residuals) if residuals else None,
+              "sd": sd(residuals) if n >= 2 else None,
+              "max_absolute": max(map(abs, residuals)) if residuals else None,
+              "durbin_watson_row_order": (sum((residuals[i] - residuals[i - 1]) ** 2 for i in range(1, n)) /
+                                           sum(value ** 2 for value in residuals))
+              if n >= 2 and sum(value ** 2 for value in residuals) > 0 else None,
+              "skewness": None, "excess_kurtosis": None, "jarque_bera": None, "jarque_bera_p": None,
+              "status": "insufficient_sample" if n < 3 else "ok",
+              "note": "Moment diagnostics and row-order Durbin-Watson are descriptive, not proof of assumptions."}
+    if n < 3:
+        return result
+    center = mean(residuals)
+    m2 = sum((value - center) ** 2 for value in residuals) / n
+    if m2 <= 0:
+        result["status"] = "zero_residual_variance"
+        return result
+    m3 = sum((value - center) ** 3 for value in residuals) / n
+    m4 = sum((value - center) ** 4 for value in residuals) / n
+    result["skewness"] = m3 / m2 ** 1.5
+    result["excess_kurtosis"] = m4 / m2 ** 2 - 3.0
+    if n >= 8:
+        jb = n / 6.0 * (result["skewness"] ** 2 + result["excess_kurtosis"] ** 2 / 4.0)
+        result["jarque_bera"] = jb
+        result["jarque_bera_p"] = p_chi2(jb, 2)
+    correlation, _p, _n = pearson(fitted, [abs(value) for value in residuals])
+    result["fitted_vs_absolute_residual_pearson_r"] = correlation
+    return result
+
+
+def multivariate_ols(cleaned, outcome, predictors, cv_folds=5, cv_seed=0,
+                     max_missing_rate=0.2, solver="auto"):
+    """Explicit-outcome/predictor OLS on numeric complete cases, with honest exclusions.
+
+    No outcome or predictor is inferred from p values. High-unusable-rate,
+    non-numeric, constant/zero-scale and collinear predictors are reported.
+    Every fit uses centered/RMS-scaled predictors (NumPy ``lstsq`` or pivoted
+    stdlib normal equations); coefficients, covariance, SE and p values are
+    transformed back to original units. CV learns scaling in each training fold.
+    """
+    rows = cleaned["rows"]
+    columns = cleaned["columns"]
+    requested = list(predictors) if isinstance(predictors, (list, tuple)) else []
+    result = {"method": "Multivariable ordinary least squares with intercept",
+              "status": "ok", "outcome": outcome, "requested_predictors": requested,
+              "predictors": [], "excluded_predictors": [], "n": 0, "p": 0,
+              "coefficients": [], "coefficient_covariance": None,
+              "standardized_coefficients": {}, "r2": None,
+              "adjusted_r2": None, "rmse": None, "residual_standard_error": None,
+              "df_residual": None, "vif": {}, "residual_diagnostics": None,
+              "cross_validation": None, "solver": None, "predictor_preprocessing": None,
+              "complete_case_exclusion": {"rows_excluded": 0, "excluded_source_rows_1based": []},
+              "source": {"file": "cleaned_table", "columns": ([outcome] if outcome else []) + requested},
+              "selection": {"max_unusable_rate": max_missing_rate, "rank_tolerance": RANK_TOLERANCE,
+                            "rule": "explicit case configuration; numeric complete cases; n>p+2; no significance-based selection; centered/RMS-scaled rank and fit"}}
+    if outcome not in columns or not requested or any(name not in columns for name in requested):
+        result.update({"status": "invalid_configuration",
+                       "error": "outcome and every requested predictor must name existing columns; at least one predictor is required"})
+        return result
+    if len(set(requested)) != len(requested) or outcome in requested:
+        result.update({"status": "invalid_configuration", "error": "predictors must be unique and distinct from outcome"})
+        return result
+    if not isinstance(max_missing_rate, (int, float)) or isinstance(max_missing_rate, bool) or not 0 <= max_missing_rate < 1:
+        result.update({"status": "invalid_configuration", "error": "max_missing_rate must be in [0,1)"})
+        return result
+
+    def numeric_profile(column):
+        nonmissing = [row.get(column) for row in rows if not is_missing(row.get(column))]
+        numeric = sum(parse_number(value) is not None for value in nonmissing)
+        return {"nonmissing": len(nonmissing), "numeric": numeric,
+                "unusable_rate": (len(rows) - numeric) / len(rows) if rows else 1.0}
+
+    outcome_profile = numeric_profile(outcome)
+    if outcome_profile["numeric"] < 3 or outcome_profile["numeric"] < 0.8 * max(1, outcome_profile["nonmissing"]):
+        result.update({"status": "invalid_configuration", "error": "outcome is not a usable numeric column",
+                       "outcome_profile": outcome_profile})
+        return result
+    if outcome_profile["unusable_rate"] > max_missing_rate:
+        result.update({"status": "unexecuted_high_missing_outcome", "outcome_profile": outcome_profile,
+                       "error": "outcome exceeds max_missing_rate; it was not silently imputed"})
+        return result
+    candidates = []
+    for name in requested:
+        profile = numeric_profile(name)
+        reason = None
+        if ID_LIKE.search(name):
+            reason = "identifier_like_column"
+        elif profile["unusable_rate"] > max_missing_rate:
+            reason = "high_missing_or_unusable"
+        elif profile["numeric"] < 3 or profile["numeric"] < 0.8 * max(1, profile["nonmissing"]):
+            reason = "not_numeric"
+        if reason:
+            result["excluded_predictors"].append({"predictor": name, "reason": reason, **profile})
+        else:
+            candidates.append(name)
+    if not candidates:
+        result.update({"status": "unexecuted_no_usable_predictors"})
+        return result
+
+    complete_rows, complete_values, excluded_rows = [], [], []
+    for index, row in enumerate(rows, start=1):
+        values = [parse_number(row.get(column)) for column in [outcome] + candidates]
+        if any(value is None for value in values):
+            excluded_rows.append(index)
+        else:
+            complete_rows.append(index)
+            complete_values.append(values)
+    result["source_rows_1based"] = complete_rows
+    result["complete_case_exclusion"] = {"rows_excluded": len(excluded_rows),
+                                         "excluded_source_rows_1based": excluded_rows,
+                                         "action": "whole-row exclusion for this model only; no imputation"}
+    result["n"] = len(complete_values)
+    if not complete_values:
+        result.update({"status": "insufficient_complete_cases"})
+        return result
+    y = [values[0] for values in complete_values]
+    if max(y) == min(y):
+        result.update({"status": "zero_variance_outcome", "error": "constant outcome has no OLS variance decomposition"})
+        return result
+    nonconstant = []
+    for j, name in enumerate(candidates, start=1):
+        values = [row[j] for row in complete_values]
+        if max(values) == min(values):
+            result["excluded_predictors"].append({"predictor": name, "reason": "constant_on_complete_cases"})
+        else:
+            try:
+                _column_center_scale(values)
+            except ValueError as exc:
+                result["excluded_predictors"].append({"predictor": name, "reason": "zero_or_nonfinite_scale_on_complete_cases",
+                                                      "detail": str(exc)})
+            else:
+                nonconstant.append(name)
+    candidate_indices = [candidates.index(name) + 1 for name in nonconstant]
+    raw_x = [[values[j] for j in candidate_indices] for values in complete_values]
+    kept_indices, collinear = _independent_predictor_columns(raw_x, nonconstant)
+    result["excluded_predictors"].extend(collinear)
+    selected = [nonconstant[index] for index in kept_indices]
+    result["predictors"] = selected
+    p = len(selected)
+    result["p"] = p
+    if p == 0:
+        result.update({"status": "unexecuted_no_independent_predictors"})
+        return result
+    if len(y) <= p + 2:
+        result.update({"status": "insufficient_complete_cases",
+                       "error": "complete-case n must be strictly greater than retained predictor count + 2"})
+        return result
+    x = [[values[candidates.index(name) + 1] for name in selected] for values in complete_values]
+    design = [[1.0] + row for row in x]  # raw units retained only as CV input
+    try:
+        fit = _fit_scaled_ols(x, y, solver)
+    except Exception as exc:
+        result.update({"status": "unexecuted_solver", "error": str(exc)})
+        return result
+    used_solver = fit["solver"]
+    beta, inverse = _original_unit_coefficients(fit["beta_scaled"], fit["inverse_scaled"],
+                                                fit["centers"], fit["scales"])
+    fitted = fit["fitted"]  # scaled-space prediction avoids large-intercept cancellation
+    residuals = [value - prediction for value, prediction in zip(y, fitted)]
+    ssres = math.fsum(value ** 2 for value in residuals)
+    outcome_mean = math.fsum(y) / len(y)
+    sst = math.fsum((value - outcome_mean) ** 2 for value in y)
+    df_residual = len(y) - p - 1
+    sigma2 = ssres / df_residual
+    covariance = [[sigma2 * value for value in row] for row in inverse]
+    r2 = 1.0 - ssres / sst
+    y_sd = sd(y)
+    coefficient_rows = []
+    standardized = {}
+    for j, term in enumerate(["(Intercept)"] + selected):
+        variance = covariance[j][j]
+        standard_error = math.sqrt(max(0.0, variance))
+        estimate = beta[j]
+        if standard_error > 0:
+            t_value = estimate / standard_error
+            p_value = p_two_sided_t(t_value, df_residual)
+        elif estimate != 0:
+            t_value, p_value = math.copysign(math.inf, estimate), 0.0
+        else:
+            t_value, p_value = None, None
+        coefficient_rows.append({"term": term, "estimate": estimate, "std_error": standard_error,
+                                 "t": t_value, "p_value": p_value})
+        if j > 0:
+            standardized[term] = estimate * sd([row[j - 1] for row in x]) / y_sd
+    result.update({"coefficients": coefficient_rows,
+                   "coefficient_covariance": {"terms": ["(Intercept)"] + selected, "matrix": covariance,
+                                               "units": "original outcome/predictor units"},
+                   "standardized_coefficients": standardized,
+                   "predictor_preprocessing": {"centers": dict(zip(selected, fit["centers"])),
+                                                "scales": dict(zip(selected, fit["scales"])),
+                                                "scale_definition": "sqrt(sum((x-center)^2)/n) on complete-case training rows",
+                                                "fit_design": "[1, (x-center)/scale]; coefficients and covariance transformed back to raw units"},
+                   "r2": r2, "adjusted_r2": 1.0 - (1.0 - r2) * (len(y) - 1) / df_residual,
+                   "rmse": math.sqrt(ssres / len(y)), "residual_standard_error": math.sqrt(max(0.0, sigma2)),
+                   "df_residual": df_residual, "solver": used_solver,
+                   "residual_diagnostics": _residual_diagnostics(residuals, fitted),
+                   "ss_residual": ssres, "ss_total": sst})
+
+    vif = {}
+    for j, name in enumerate(selected):
+        if p == 1:
+            vif[name] = 1.0
+            continue
+        # For a scaled design, VIF_j=(Z_j'Z_j)*[(Z'Z)^-1]_jj; this is the
+        # same auxiliary-regression definition without another raw-unit fit.
+        column_ss = math.fsum(row[j + 1] ** 2 for row in fit["scaled_design"])
+        value = column_ss * fit["inverse_scaled"][j + 1][j + 1]
+        vif[name] = value if math.isfinite(value) and value >= 0 else None
+    result["vif"] = vif
+    result["vif_note"] = "VIF=1/(1-R²), computed as (Z_j'Z_j)*inverse(Z'Z)_jj on the centered/RMS-scaled design; null means numerically undefined."
+    result["cross_validation"] = _deterministic_kfold_cv(design, y, selected, cv_folds, cv_seed, solver)
+    return _finite_tree(result)
+
+
 # ----------------------------------------------------------------------------- figures
 def write_svg_bar_fallback(path, labels, values, title, ylabel):
     w, h, pad = 640, 400, 60
@@ -990,7 +1499,7 @@ def fmt_p(p):
     return "%.4f" % p
 
 
-def build_report(case_meta, files, table_summaries, desc, tests, corr, regs, figs, warnings):
+def build_report(case_meta, files, table_summaries, desc, tests, corr, regs, figs, warnings, multi_regs=None):
     L = []
     L.append("# 数据分析报告（自动生成，所有数字与 result.json 同源）\n")
     L.append("## 1. 数据快照\n")
@@ -1047,6 +1556,33 @@ def build_report(case_meta, files, table_summaries, desc, tests, corr, regs, fig
         for r in regs:
             L.append("- `%s ~ %s`: slope=%s, intercept=%s, R²=%s, n=%s, p=%s" % (
                 r["outcome"], r["predictor"], r["slope"], r["intercept"], r["r2"], r["n"], fmt_p(r["p_value"])))
+    if multi_regs:
+        L.append("\n### case 显式配置的多变量 OLS\n")
+        L.append("仅在 `case.multivariate_ols` 明确指定 outcome/predictors 后运行；不是按显著性自动选模。")
+        L.append("拟合先对各 predictor 中心化并按 RMS 尺度化，再将系数、协方差/SE/p 变回原始单位；CV 每折仅用训练折估计 center/scale，近共线 pivot 阈值为 1e-12。")
+        L.append("| 名称 | 表/来源 | outcome | 保留 predictors | 状态 | n | R² | 调整R² | RMSE | CV R² | CV RMSE | solver |")
+        L.append("|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---|")
+        for model in multi_regs:
+            cv = model.get("cross_validation") or {}
+            L.append("| %s | %s / %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                model.get("name"), model.get("table"), model.get("source_file"), model.get("outcome"),
+                ", ".join(model.get("predictors") or []), model.get("status"), model.get("n"),
+                model.get("r2"), model.get("adjusted_r2"), model.get("rmse"), cv.get("r2"), cv.get("rmse"),
+                model.get("solver")))
+            if model.get("coefficients"):
+                L.append("\n系数（标准化系数仅用于 predictor；VIF 与诊断见 JSON/CSV）：")
+                L.append("| term | estimate | SE | standardized | VIF |")
+                L.append("|---|---:|---:|---:|---:|")
+                for coefficient in model["coefficients"]:
+                    term = coefficient["term"]
+                    L.append("| %s | %s | %s | %s | %s |" % (
+                        term, coefficient.get("estimate"), coefficient.get("std_error"),
+                        (model.get("standardized_coefficients") or {}).get(term),
+                        (model.get("vif") or {}).get(term)))
+            if model.get("excluded_predictors"):
+                L.append("\n排除 predictors：`%s`。" % json.dumps(model["excluded_predictors"], ensure_ascii=False))
+            if model.get("error"):
+                L.append("\n未执行原因：%s" % model["error"])
     L.append("")
     L.append("## 6. 图表\n")
     if figs:
@@ -1064,6 +1600,43 @@ def build_report(case_meta, files, table_summaries, desc, tests, corr, regs, fig
 
 
 # ----------------------------------------------------------------------------- pipeline
+def configured_multivariate_ols(cleaned_tables, case):
+    """Run only models explicitly declared by ``case.multivariate_ols``."""
+    raw = case.get("multivariate_ols", case.get("multivariate_regression", [])) if isinstance(case, dict) else []
+    if not raw:
+        return []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return [{"status": "invalid_configuration", "error": "case.multivariate_ols must be an object or list"}]
+    models = []
+    for index, config in enumerate(raw, start=1):
+        if not isinstance(config, dict):
+            models.append({"status": "invalid_configuration", "config_index": index,
+                           "error": "each multivariate_ols entry must be an object"})
+            continue
+        selector = config.get("table", config.get("source_file"))
+        matches = [c for c in cleaned_tables if selector is not None and
+                   selector in (c.get("name"), c.get("source_file"))]
+        if selector is None and len(cleaned_tables) == 1:
+            matches = list(cleaned_tables)
+        if not matches:
+            models.append({"status": "invalid_configuration", "config_index": index,
+                           "outcome": config.get("outcome"), "requested_predictors": config.get("predictors"),
+                           "error": ("table must identify a unique loaded table when multiple tables are present"
+                                     if selector is None else "configured table was not found or was ambiguous")})
+            continue
+        for cleaned in matches:
+            fit = multivariate_ols(cleaned, config.get("outcome"), config.get("predictors"),
+                                   cv_folds=config.get("cv_folds", 5), cv_seed=config.get("cv_seed", 0),
+                                   max_missing_rate=config.get("max_missing_rate", 0.2),
+                                   solver=config.get("solver", "auto"))
+            fit.update({"table": cleaned["name"], "source_file": cleaned["source_file"],
+                        "config_index": index, "name": config.get("name") or "multivariate_ols_%d" % index})
+            models.append(fit)
+    return models
+
+
 def snapshot_files(files, work_dir):
     snap = os.path.join(work_dir, "snapshots")
     os.makedirs(snap, exist_ok=True)
@@ -1132,6 +1705,14 @@ def run_pipeline(input_dir, case_path, out_dir, work_dir, max_figures=3, no_figu
             for figure in local_figs:
                 figure.update(provenance)
             figs.extend(local_figs)
+    multi_regs_all = configured_multivariate_ols(cleaned_tables, case)
+    for model in multi_regs_all:
+        if model.get("status") != "ok":
+            warnings.append("多变量 OLS %s 未完整执行：%s（%s）" % (
+                model.get("name", model.get("config_index")), model.get("status"), model.get("error", "inspect exclusions")))
+        elif (model.get("cross_validation") or {}).get("status") != "ok":
+            warnings.append("多变量 OLS %s 的 CV 状态为 %s；拟合与 CV 分开报告。" % (
+                model.get("name"), (model.get("cross_validation") or {}).get("status")))
     if not figs:
         warnings.append("未生成图表（无可计算图形、数据不合适、已禁用绘图或 matplotlib 不可用）。")
 
@@ -1154,6 +1735,32 @@ def run_pipeline(input_dir, case_path, out_dir, work_dir, max_figures=3, no_figu
         art.append({"path": write_rows("correlations.csv", corr_all, list(corr_all[0].keys())), "kind": "table"})
     if regs_all:
         art.append({"path": write_rows("regressions.csv", regs_all, list(regs_all[0].keys())), "kind": "table"})
+    if multi_regs_all:
+        flat_multi = []
+        for model in multi_regs_all:
+            cv = model.get("cross_validation") or {}
+            flat_multi.append({
+                "name": model.get("name"), "table": model.get("table"), "source_file": model.get("source_file"),
+                "outcome": model.get("outcome"), "predictors": json.dumps(model.get("predictors") or [], ensure_ascii=False),
+                "requested_predictors": json.dumps(model.get("requested_predictors") or [], ensure_ascii=False),
+                "excluded_predictors": json.dumps(model.get("excluded_predictors") or [], ensure_ascii=False),
+                "status": model.get("status"), "error": model.get("error"), "n": model.get("n"), "p": model.get("p"),
+                "r2": model.get("r2"), "adjusted_r2": model.get("adjusted_r2"), "rmse": model.get("rmse"),
+                "df_residual": model.get("df_residual"), "coefficients_json": json.dumps(model.get("coefficients") or [], ensure_ascii=False),
+                "standardized_coefficients_json": json.dumps(model.get("standardized_coefficients") or {}, ensure_ascii=False),
+                "vif_json": json.dumps(model.get("vif") or {}, ensure_ascii=False),
+                "residual_diagnostics_json": json.dumps(model.get("residual_diagnostics"), ensure_ascii=False),
+                "cv_status": cv.get("status"), "cv_k": cv.get("k"), "cv_seed": cv.get("seed"),
+                "cv_r2": cv.get("r2"), "cv_rmse": cv.get("rmse"),
+                "cv_mean_fold_r2": cv.get("mean_fold_r2"), "cv_mean_fold_rmse": cv.get("mean_fold_rmse"),
+                "solver": model.get("solver"), "complete_case_excluded_rows": (model.get("complete_case_exclusion") or {}).get("rows_excluded"),
+                "source_rows_1based": json.dumps(model.get("source_rows_1based") or [])})
+        multi_columns = ["name", "table", "source_file", "outcome", "predictors", "requested_predictors",
+                         "excluded_predictors", "status", "error", "n", "p", "r2", "adjusted_r2", "rmse",
+                         "df_residual", "coefficients_json", "standardized_coefficients_json", "vif_json",
+                         "residual_diagnostics_json", "cv_status", "cv_k", "cv_seed", "cv_r2", "cv_rmse",
+                         "cv_mean_fold_r2", "cv_mean_fold_rmse", "solver", "complete_case_excluded_rows", "source_rows_1based"]
+        art.append({"path": write_rows("multivariate_regressions.csv", flat_multi, multi_columns), "kind": "table"})
     for f in figs:
         for k in ("png", "svg"):
             if f.get(k):
@@ -1161,7 +1768,8 @@ def run_pipeline(input_dir, case_path, out_dir, work_dir, max_figures=3, no_figu
     for c in cleaned_tables:
         art.append({"path": c["cleaned_csv"], "kind": "cleaned_table"})
 
-    report_md = build_report(case, files, table_summaries, desc_all, tests_all, corr_all, regs_all, figs, warnings)
+    report_md = build_report(case, files, table_summaries, desc_all, tests_all, corr_all, regs_all, figs, warnings,
+                             multi_regs=multi_regs_all)
     rp = os.path.join(out_dir, "report.md")
     with open(rp, "w", encoding="utf-8") as fh:
         fh.write(report_md)
@@ -1183,6 +1791,7 @@ def run_pipeline(input_dir, case_path, out_dir, work_dir, max_figures=3, no_figu
         "group_tests": tests_all,
         "correlations": corr_all,
         "regressions": regs_all,
+        "multivariate_regressions": multi_regs_all,
         "figures": figs,
         "row_counts": {c["name"]: c["row_counts"] for c in cleaned_tables},
         "warnings": warnings,
@@ -1307,6 +1916,39 @@ def _self_test():
     assert xlsx_tables[0]["columns"] == ["group", "x"]
     assert xlsx_tables[0]["rows"] == [{"group": "A", "x": "1"}, {"group": "B", "x": "2"}]
 
+    # Explicit multivariate OLS: exact coefficients, collinearity exclusion, VIF and seeded CV.
+    multi_rows = []
+    for i in range(36):
+        x1, x2 = float(i % 6), float((i * 2) % 7)
+        multi_rows.append({"x1": x1, "x2": x2, "x_copy": 2 * x1, "constant": 1,
+                           "y": 1.0 + 2.0 * x1 + 3.0 * x2})
+    multi_clean = {"columns": ["y", "x1", "x2", "x_copy", "constant"], "rows": multi_rows}
+    multi_fit = multivariate_ols(multi_clean, "y", ["x1", "x2", "x_copy", "constant"],
+                                 cv_folds=6, cv_seed=13, solver="stdlib")
+    assert multi_fit["status"] == "ok" and multi_fit["predictors"] == ["x1", "x2"]
+    assert [row["reason"] for row in multi_fit["excluded_predictors"]] == ["constant_on_complete_cases", "collinear_with_earlier_predictors"]
+    estimates = {row["term"]: row["estimate"] for row in multi_fit["coefficients"]}
+    assert abs(estimates["(Intercept)"] - 1.0) < 1e-10
+    assert abs(estimates["x1"] - 2.0) < 1e-10 and abs(estimates["x2"] - 3.0) < 1e-10
+    assert abs(multi_fit["r2"] - 1.0) < 1e-12 and multi_fit["cross_validation"]["rmse"] < 1e-10
+    assert all(value is not None and value >= 1.0 for value in multi_fit["vif"].values())
+
+    # Large-offset red team: both numerical backends fit in scaled coordinates.
+    offset_clean = {"columns": ["y", "x"], "rows": [
+        {"x": 1e8 + i, "y": 1 + 3 * i + 0.1 * (i % 2)} for i in range(10)]}
+    offset_solvers = ["stdlib"]
+    try:
+        import numpy  # type: ignore  # noqa: F401
+        offset_solvers.append("numpy")
+    except Exception:
+        pass
+    for offset_solver in offset_solvers:
+        offset_fit = multivariate_ols(offset_clean, "y", ["x"], cv_folds=0, solver=offset_solver)
+        offset_estimates = {row["term"]: row["estimate"] for row in offset_fit["coefficients"]}
+        assert offset_fit["status"] == "ok"
+        assert abs(offset_estimates["x"] - 3.003030303030303) < 1e-10
+        assert abs(offset_fit["r2"] - 0.9999674171913008) < 1e-12
+
     # verify script self-test is also exercised
     vk._self_test()
     print("SELF-TEST PASSED")
@@ -1353,6 +1995,7 @@ def main(argv=None):
                       "tables": list(res["results"]["row_counts"].keys()),
                       "group_tests": len(res["results"]["group_tests"]),
                       "correlations": len(res["results"]["correlations"]),
+                      "multivariate_regressions": len(res["results"].get("multivariate_regressions", [])),
                       "figures": [f["figure"] for f in res["results"]["figures"]]}, ensure_ascii=False, indent=2))
     return 0
 

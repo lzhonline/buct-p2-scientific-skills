@@ -17,10 +17,15 @@ verify_contract``.  It checks the initial explicit-null fallback, final contract
 mapping, case id, verbatim output contract, reasonable status, and real non-empty
 artifact files.  PPT rendering is intentionally skipped to keep the suite fast;
 PPT results therefore remain ``partial`` even when a renderer is installed.
+G04 SVG verification is not skipped: installed Microsoft Edge is required. The
+harness also serves a loopback request recorder while measuring a hostile SVG,
+requiring zero onload/external-image/CSS requests, removed local-file images and
+successful sanitized text measurement.
 """
 from __future__ import annotations
 
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
@@ -30,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -628,6 +634,98 @@ def case_style(ctx):
     )
 
 
+class LoopbackRequestRecorder(BaseHTTPRequestHandler):
+    requests = []
+
+    def record_request(self):
+        type(self).requests.append({"method": self.command, "path": self.path})
+        self.send_response(204)
+        self.end_headers()
+
+    do_GET = record_request
+    do_POST = record_request
+    do_PUT = record_request
+    do_CONNECT = record_request
+
+    def log_message(self, format, *args):
+        pass
+
+
+def exercise_real_edge_svg_security(ctx, browser, target_map):
+    """Prove hostile active/resource SVG content causes zero loopback requests."""
+    LoopbackRequestRecorder.requests = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackRequestRecorder)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    base = "http://127.0.0.1:%d" % port
+    local_image = ctx.work / "local-file-image.svg"
+    write_text(local_image, "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4'/></svg>")
+    hostile_svg = ctx.work / "hostile-untrusted.svg"
+    write_text(
+        hostile_svg,
+        "<svg xmlns='http://www.w3.org/2000/svg' width='320' height='120' viewBox='0 0 320 120' "
+        "onload=\"fetch('%s/onload')\">"
+        "<script>fetch('%s/script')</script>"
+        "<foreignObject><body xmlns='http://www.w3.org/1999/xhtml'>"
+        "<img src='%s/foreign.png' onerror=\"fetch('%s/foreign-event')\" /></body></foreignObject>"
+        "<image href='%s/external.png'/><image href='%s'/>"
+        "<style>@import url('%s/import.css'); text { font-size:10px; fill:url('%s/paint') }</style>"
+        "<text id='title' xml:lang='en' x='12' y='30' onmouseover=\"fetch('%s/event')\">Control (n = 3)</text>"
+        "<text id='axis' xml:lang='en' x='12' y='60'>H₂O at 25 °C</text></svg>"
+        % (base, base, base, base, base, local_image.resolve().as_uri(), base, base, base),
+    )
+    map_path = ctx.work / "hostile_target_map.json"
+    write_json(map_path, target_map)
+    measurement_path = ctx.output / "renderer_security_measurement.json"
+    try:
+        ctx.run(
+            "label:measure-svg-hostile-loopback",
+            "labelcheck.py",
+            ["measure-svg", "--svg", hostile_svg, "--map", map_path,
+             "--out", measurement_path, "--browser", browser],
+        )
+        time.sleep(0.25)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    requests = list(LoopbackRequestRecorder.requests)
+    require(requests == [], "hostile SVG generated loopback requests: %r" % requests)
+    measurement = read_json(measurement_path)
+    require(measurement.get("renderer_computed") is True, "hostile sanitized SVG text was not measured")
+    require(len(measurement.get("labels") or []) == len(target_map), "hostile sanitized SVG labels missing")
+    require(all(item.get("width", 0) > 0 and item.get("height", 0) > 0
+                for item in measurement["labels"]), "hostile sanitized SVG text bounds are empty")
+    sanitization = measurement.get("sanitization") or {}
+    removed = sanitization.get("removed_elements_by_tag") or {}
+    require(sanitization.get("safe_dom_rebuilt") is True, "source SVG was not rebuilt into a safe DOM")
+    require(removed.get("script", 0) >= 1 and removed.get("foreignObject", 0) >= 1,
+            "script/foreignObject sanitization was not recorded")
+    require(removed.get("image", 0) >= 2, "external and local file images were not both removed")
+    require((sanitization.get("removed_attributes") or {}).get("event_on", 0) >= 2,
+            "SVG on* event handlers were not removed")
+    csp = measurement.get("content_security_policy") or ""
+    for directive in ("default-src 'none'", "connect-src 'none'", "img-src 'none'",
+                      "font-src 'none'", "media-src 'none'", "object-src 'none'", "script-src 'sha256-"):
+        require(directive in csp, "strict measurement CSP missing %s" % directive)
+    require(measurement.get("allow_file_access_from_files") is False,
+            "file access relaxation must not be enabled")
+    require("--disable-background-networking" in (measurement.get("browser_network_flags") or []),
+            "background networking was not disabled")
+    require(any(str(item).startswith("--host-resolver-rules=")
+                for item in measurement.get("browser_network_flags") or []),
+            "host resolver lockdown was not recorded")
+    return {
+        "real_edge": os.path.basename(browser).lower() == "msedge.exe",
+        "loopback_origin": base, "loopback_requests": requests,
+        "onload_fetch_requests": 0, "external_image_requests": 0,
+        "local_file_images_removed": removed.get("image", 0) >= 2,
+        "text_measurement_succeeded": True, "measurement_path": measurement_path.name,
+        "sanitized_svg_sha256": sanitization.get("sanitized_svg_sha256"),
+    }
+
+
 def case_labels(ctx):
     ctx.initialize()
     plan_path = ctx.output / "label_plan.json"
@@ -672,6 +770,38 @@ def case_labels(ctx):
             for name in ("line_breaks", "overlap", "occlusion", "non_target_changes")
         },
     }
+    renderer_measurement_path = ctx.output / "renderer_measurement.json"
+    renderer_status = "measured_and_reexecuted_by_verify_real_edge"
+    # G04 SVG verification now requires a fresh real browser execution. The
+    # harness deliberately requires installed Edge rather than silently skipping.
+    spec = importlib.util.spec_from_file_location(
+        "buct_smoke_labelcheck_%s" % ctx.package, ctx.skill / "scripts" / "labelcheck.py"
+    )
+    label_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(label_module)
+    edge_candidates = []
+    for variable in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
+        root = os.environ.get(variable)
+        if root:
+            edge_candidates.append(Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    browser = next((str(path) for path in edge_candidates if path.is_file()), None)
+    browser = browser or label_module.detect_browser()
+    require(browser is not None and os.path.basename(browser).lower() == "msedge.exe",
+            "real Microsoft Edge is required for G04 SVG verification harness")
+    map_path = ctx.work / "renderer_target_map.json"
+    write_json(map_path, observed["target_element_map"])
+    ctx.run(
+        "label:measure-svg",
+        "labelcheck.py",
+        ["measure-svg", "--svg", edited_svg, "--map", map_path,
+         "--out", renderer_measurement_path, "--browser", browser],
+    )
+    measurement = read_json(renderer_measurement_path)
+    require(measurement.get("renderer_computed") is True, "real Edge measurement was not computed")
+    require(measurement.get("source_sha256") == label_module.sha256_file(edited_svg),
+            "renderer source SHA-256 mismatch")
+    observed["renderer_measurement"] = str(renderer_measurement_path)
+    renderer_security = exercise_real_edge_svg_security(ctx, browser, observed["target_element_map"])
     observed_path = ctx.output / "observed_fixture.json"
     write_json(observed_path, observed)
     audit_path = ctx.output / "label_audit.json"
@@ -682,11 +812,21 @@ def case_labels(ctx):
     )
     audit = read_json(audit_path)
     require(audit["pass"], "synthetic observed label fixture did not pass")
-    return ctx.finalize(
+    fresh_renderer = next(check for check in audit["artifact_checks"]
+                          if check["name"] == "renderer_measurement")
+    require(fresh_renderer["pass"] and fresh_renderer["measured"].get("executed_by_verify") is True,
+            "verify did not execute its own real Edge measurement")
+    require(fresh_renderer["measured"].get("browser_path") == browser,
+            "verify did not use the supplied real Edge browser hint")
+    require(fresh_renderer["measured"].get("source_sha256") == label_module.sha256_file(edited_svg),
+            "verify fresh measurement was not against current edited SVG")
+    final = ctx.finalize(
         status="success",
-        results={"label_plan": plan, "label_audit": audit, "fixture_only": True},
+        results={"label_plan": plan, "label_audit": audit, "fixture_only": True,
+                 "renderer_measurement_status": renderer_status,
+                 "real_edge_loopback_security": renderer_security},
         overrides={
-            "summary": "Literal label plan and exact synthetic observed-fixture verification passed.",
+            "summary": "Literal label plan and exact synthetic observed-fixture verification passed; renderer status: %s." % renderer_status,
             "plan_path": "label_plan.json",
             "audit_path": "label_audit.json",
             "labels_verified": len(plan["labels"]),
@@ -698,11 +838,16 @@ def case_labels(ctx):
             "source_fixture.svg",
             "label_fixture.svg",
             "observed_fixture.json",
+            "renderer_measurement.json",
+            "renderer_security_measurement.json",
         ],
         uncertainty=[
             "Both output and observed records are synthetic fixtures; the audit is not OCR, translation, or independent proof of visual truth."
         ],
     )
+    final["verify_executed_by_verify"] = True
+    final["real_edge_loopback_security"] = renderer_security
+    return final
 
 
 def case_export(ctx):

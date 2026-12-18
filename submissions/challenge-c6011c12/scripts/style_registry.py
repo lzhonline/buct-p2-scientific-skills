@@ -249,26 +249,110 @@ def svg_texts(root):
     return ["".join(element.itertext()) for element in root.iter() if local_tag(element) == "text"]
 
 
-def inline_style(element):
+def css_declarations(text):
+    """Parse the small declaration subset used by the static SVG audit."""
     declarations = {}
-    for item in element.get("style", "").split(";"):
-        if ":" in item:
-            name, value = item.split(":", 1)
-            declarations[name.strip().lower()] = value.strip()
+    for item in (text or "").split(";"):
+        if ":" not in item:
+            continue
+        name, value = item.split(":", 1)
+        name = name.strip().lower()
+        value = value.strip()
+        important = bool(re.search(r"\s*!important\s*$", value, re.I))
+        if important:
+            value = re.sub(r"\s*!important\s*$", "", value, flags=re.I).strip()
+        if re.fullmatch(r"[a-z][a-z0-9-]*", name) and value:
+            declarations[name] = {"value": value, "important": important}
     return declarations
 
 
-def svg_declaration(element, name):
-    """Inline style wins over the same element's presentation attribute."""
-    style = inline_style(element)
-    return style[name] if name in style else element.get(name)
+def inline_style(element):
+    return {name: item["value"] for name, item in css_declarations(element.get("style", "")).items()}
+
+
+SIMPLE_CSS_SELECTOR = re.compile(r"(?:[A-Za-z_][\w-]*|\.[\w-]+|#[\w-]+)\Z")
+
+
+def simple_selector_specificity(selector, element):
+    if selector.startswith("#"):
+        return (100, element.get("id") == selector[1:])
+    if selector.startswith("."):
+        return (10, selector[1:] in (element.get("class") or "").split())
+    return (1, local_tag(element) == selector)
+
+
+class SVGStyleParents(dict):
+    """Parent map carrying the deliberately small, static CSS cascade context."""
+
+    def __init__(self, root):
+        super().__init__((child, parent) for parent in root.iter() for child in parent)
+        self.declarations = {}
+
+
+def svg_style_parents(root):
+    """Build parent links and simple tag/.class/#id author-style declarations.
+
+    This is not a browser CSS engine: no combinators, pseudo selectors, at-rules,
+    inheritance of every CSS property, or external stylesheets are attempted.
+    """
+    context = SVGStyleParents(root)
+    rules = []
+    order = 0
+    for style_element in (item for item in root.iter() if local_tag(item) == "style"):
+        css = re.sub(r"/\*.*?\*/", "", "".join(style_element.itertext()), flags=re.S)
+        for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css, re.S):
+            raw_selectors, body = match.groups()
+            declarations = css_declarations(body)
+            for raw_selector in raw_selectors.split(","):
+                selector = raw_selector.strip()
+                if SIMPLE_CSS_SELECTOR.fullmatch(selector):
+                    rules.append((selector, declarations, order))
+                    order += 1
+    for element in root.iter():
+        if local_tag(element) == "style":
+            continue
+        candidates = {}
+        presentation = {name: {"value": element.get(name), "important": False}
+                        for name in ("display", "visibility", "opacity", "fill-opacity", "font-size",
+                                     "font-family", "transform", "transform-origin", "marker-start",
+                                     "marker-mid", "marker-end")
+                        if element.get(name) is not None}
+        for name, declaration in presentation.items():
+            # (important, inline-origin, specificity, source order)
+            candidates[name] = (declaration, (0, 0, 0, -1))
+        for selector, declarations, source_order in rules:
+            specificity, matches = simple_selector_specificity(selector, element)
+            if not matches:
+                continue
+            for name, declaration in declarations.items():
+                rank = (int(declaration["important"]), 0, specificity, source_order)
+                if name not in candidates or rank >= candidates[name][1]:
+                    candidates[name] = (declaration, rank)
+        for name, declaration in css_declarations(element.get("style", "")).items():
+            rank = (int(declaration["important"]), 1, 1000, 0)
+            if name not in candidates or rank >= candidates[name][1]:
+                candidates[name] = (declaration, rank)
+        context.declarations[element] = {name: item[0]["value"] for name, item in candidates.items()}
+    return context
+
+
+def style_parents(root, parents):
+    return parents if isinstance(parents, SVGStyleParents) else svg_style_parents(root)
+
+
+def svg_declaration(element, name, parents=None):
+    """Resolve presentation, simple author CSS and inline style with !important."""
+    if parents is not None and element in getattr(parents, "declarations", {}):
+        return parents.declarations[element].get(name)
+    inline = css_declarations(element.get("style", "")).get(name)
+    return inline["value"] if inline else element.get(name)
 
 
 def inherited_svg_declaration(element, parents, name):
-    """Resolve a direct/inherited declaration with inline-style precedence."""
+    """Resolve inherited declarations after the supported static cascade."""
     current = element
     while current is not None:
-        declaration = svg_declaration(current, name)
+        declaration = svg_declaration(current, name, parents)
         if declaration is not None:
             return declaration
         current = parents.get(current)
@@ -278,8 +362,8 @@ def inherited_svg_declaration(element, parents, name):
 def svg_element_hidden(element, parents):
     current = element
     while current is not None:
-        display = (svg_declaration(current, "display") or "").strip().lower()
-        opacity = svg_declaration(current, "opacity")
+        display = (svg_declaration(current, "display", parents) or "").strip().lower()
+        opacity = svg_declaration(current, "opacity", parents)
         if display == "none":
             return True
         if opacity is not None:
@@ -303,7 +387,7 @@ def svg_element_hidden(element, parents):
 
 
 def visible_svg_text_elements(root):
-    parents = {child: parent for parent in root.iter() for child in parent}
+    parents = svg_style_parents(root)
     return [element for element in root.iter()
             if local_tag(element) == "text" and "".join(element.itertext()).strip()
             and not svg_element_hidden(element, parents)]
@@ -313,6 +397,177 @@ def visible_svg_texts(root):
     return ["".join(element.itertext()) for element in visible_svg_text_elements(root)]
 
 
+TOPOLOGY_GRAPHIC_TAGS = {
+    "path", "rect", "circle", "ellipse", "line", "polyline", "polygon", "text", "use", "image",
+}
+TOPOLOGY_DEFINITION_TAGS = {
+    "defs", "symbol", "marker", "clipPath", "mask", "pattern",
+    "linearGradient", "radialGradient", "meshgradient",
+}
+TOPOLOGY_GEOMETRY_ATTRIBUTES = (
+    "d", "x", "y", "x1", "x2", "y1", "y2", "cx", "cy", "r", "rx", "ry",
+    "points", "width", "height", "viewBox", "transform", "transform-origin",
+)
+
+
+def normalized_geometry_value(value):
+    """Ignore formatting-only whitespace changes, not geometric values."""
+    return " ".join(value.split()) if isinstance(value, str) else value
+
+
+def connector_geometry(element, parents):
+    """Return a stable geometry signature, including inherited layout transforms."""
+    geometry = {name: normalized_geometry_value(element.get(name))
+                for name in TOPOLOGY_GEOMETRY_ATTRIBUTES if element.get(name) is not None}
+    for name in ("transform", "transform-origin"):
+        value = svg_declaration(element, name, parents)
+        if value is not None:
+            geometry["computed:" + name] = normalized_geometry_value(value)
+    ancestors = []
+    current = parents.get(element)
+    while current is not None:
+        ancestors.append(current)
+        current = parents.get(current)
+    transform_chain = []
+    for ancestor in reversed(ancestors):
+        transform = svg_declaration(ancestor, "transform", parents)
+        origin = svg_declaration(ancestor, "transform-origin", parents)
+        if transform is not None or origin is not None:
+            transform_chain.append({"tag": local_tag(ancestor), "id": ancestor.get("id"),
+                                    "transform": normalized_geometry_value(transform),
+                                    "transform-origin": normalized_geometry_value(origin)})
+    geometry["ancestor_transform_chain"] = transform_chain
+    canonical = json.dumps(geometry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return geometry, hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def svg_scientific_topology(root):
+    """Measure visible SVG graphic instances and marker-bearing connectors.
+
+    Definition children are not counted at their declaration site. A visible <use>
+    is counted once and its referenced visible graphics are instantiated once per
+    use; cycles, missing targets and duplicate referenced ids are explicit errors.
+    This is an XML instance count, not an interpretation of the declared node_count.
+    """
+    parents = svg_style_parents(root)
+    by_id = {}
+    for element in root.iter():
+        if element.get("id"):
+            by_id.setdefault(element.get("id"), []).append(element)
+    records = []
+    connectors = []
+    errors = []
+
+    def visit(element, inherited_hidden=False, use_stack=(), referenced=False):
+        tag = local_tag(element)
+        if not tag:
+            return
+        if tag in TOPOLOGY_DEFINITION_TAGS and not referenced:
+            return
+        hidden = inherited_hidden or svg_element_hidden(element, parents)
+        if hidden:
+            return
+        if tag in TOPOLOGY_GRAPHIC_TAGS and (tag != "text" or "".join(element.itertext()).strip()):
+            geometry, signature = connector_geometry(element, parents)
+            record = {"order": len(records), "tag": tag, "id": element.get("id"),
+                      "geometry": geometry, "geometry_sha256": signature}
+            records.append(record)
+            markers = {position: svg_declaration(element, "marker-" + position, parents)
+                       for position in ("start", "mid", "end")}
+            marker_positions = [position for position, value in markers.items()
+                                if value is not None and value.strip() and value.strip().lower() != "none"]
+            if marker_positions:
+                connectors.append({"id": element.get("id"), "tag": tag,
+                                   "marker_positions": marker_positions,
+                                   "geometry": geometry, "geometry_sha256": signature})
+        if tag == "use":
+            href = element.get("href", element.get("{http://www.w3.org/1999/xlink}href", "")).strip()
+            match = re.fullmatch(r"#(.+)", href)
+            if not match:
+                errors.append("visible use id %r needs a local #id reference" % element.get("id"))
+            else:
+                target_id = match.group(1)
+                targets = by_id.get(target_id, [])
+                if len(targets) != 1:
+                    errors.append("visible use id %r target %r must occur exactly once" %
+                                  (element.get("id"), target_id))
+                elif target_id in use_stack:
+                    errors.append("cyclic use reference involving %r" % target_id)
+                else:
+                    visit(targets[0], hidden, use_stack + (target_id,), referenced=True)
+            # A use shadow tree comes from its reference; literal children are not rendered.
+            return
+        for child in element:
+            visit(child, hidden, use_stack)
+
+    for child in root:
+        visit(child)
+    tag_counts = {}
+    unidentified_tag_counts = {}
+    for record in records:
+        tag = record["tag"]
+        tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        if not record["id"]:
+            unidentified_tag_counts[tag] = unidentified_tag_counts.get(tag, 0) + 1
+    identified = {}
+    anonymous = []
+    for connector in connectors:
+        comparable = {"tag": connector["tag"], "marker_positions": connector["marker_positions"],
+                      "geometry_sha256": connector["geometry_sha256"]}
+        if connector["id"]:
+            identified.setdefault(connector["id"], []).append(comparable)
+        else:
+            anonymous.append(comparable)
+    for values in identified.values():
+        values.sort(key=lambda item: json.dumps(item, sort_keys=True))
+    anonymous.sort(key=lambda item: json.dumps(item, sort_keys=True))
+    connectors.sort(key=lambda item: (item["id"] or "", item["tag"], item["geometry_sha256"]))
+    ordered_signatures = [{"order": record["order"], "id": record["id"], "tag": record["tag"],
+                           "geometry_sha256": record["geometry_sha256"]} for record in records]
+    return {
+        "actual_node_count": len(records),
+        "ordered_visible_graphic_signatures": ordered_signatures,
+        "visible_graphics": records,
+        "visible_graphic_elements_by_tag": dict(sorted(tag_counts.items())),
+        "unidentified_visible_graphic_elements_by_tag": dict(sorted(unidentified_tag_counts.items())),
+        "visible_text_count": tag_counts.get("text", 0),
+        "marked_connector_count": len(connectors),
+        "marked_connectors_by_position": {position: sum(position in item["marker_positions"] for item in connectors)
+                                           for position in ("start", "mid", "end")},
+        "connectors": connectors,
+        "identified_connector_signatures": identified,
+        "unidentified_connector_signatures": anonymous,
+        "use_expansion_errors": errors,
+        "counting_rule": "visible render-tree graphics; defs declarations excluded; each use plus each referenced visible instance counted once",
+    }
+
+
+def compare_scientific_topology(source_root, output_root, declared_node_count):
+    source = svg_scientific_topology(source_root)
+    output = svg_scientific_topology(output_root)
+    fields = (
+        "actual_node_count", "ordered_visible_graphic_signatures", "visible_graphic_elements_by_tag",
+        "unidentified_visible_graphic_elements_by_tag", "visible_text_count",
+        "marked_connector_count", "marked_connectors_by_position",
+        "identified_connector_signatures", "unidentified_connector_signatures",
+    )
+    differences = [{"field": field, "source": source[field], "output": output[field]}
+                   for field in fields if source[field] != output[field]]
+    errors = ["source: " + item for item in source["use_expansion_errors"]]
+    errors.extend("output: " + item for item in output["use_expansion_errors"])
+    return {
+        "pass": not differences and not errors,
+        "measured": {
+            "source": source, "output": output, "differences": differences,
+            "errors": errors, "declared_node_count": declared_node_count,
+            "source_actual_node_count": source["actual_node_count"],
+            "output_actual_node_count": output["actual_node_count"],
+            "declared_node_count_compared_to_xml_count": False,
+        },
+        "source": source, "output": output,
+    }
+
+
 def svg_series_style_metrics(source_root, output_root):
     """Collect real, per-SVG declarations for the series-level report.
 
@@ -320,7 +575,7 @@ def svg_series_style_metrics(source_root, output_root):
     Keeping them separate from pass/fail palette checks lets a series use different
     declared data colors without treating that legitimate variation as a font drift.
     """
-    parents = {child: parent for parent in output_root.iter() for child in parent}
+    parents = svg_style_parents(output_root)
     visible_fonts = set()
     visible_text_fonts = []
     for element in visible_svg_text_elements(output_root):
@@ -424,7 +679,7 @@ def svg_style_checks(root, global_style, figure, output):
     global_fonts = {item.strip().strip("'\"").lower() for item in global_font.split(",") if item.strip()}
     generic_fonts = {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"}
     actual_fonts = []
-    parents = {child: parent for parent in root.iter() for child in parent}
+    parents = svg_style_parents(root)
     invalid_visible_text = []
     visible_text_fonts = []
     for element in visible_svg_text_elements(root):
@@ -608,6 +863,8 @@ def audit_generated_svg(source_path, output_path, figure, output, orientation, g
         "stroke_widths": [], "stroke_widths_pt": [],
         "source_visible_text_count": None, "output_visible_text_count": None,
         "preserve_id_geometry_difference_count": None,
+        "source_actual_node_count": None, "output_actual_node_count": None,
+        "source_marked_connector_count": None, "output_marked_connector_count": None,
     }
 
     def add(name, passed, measured, note=None):
@@ -654,6 +911,21 @@ def audit_generated_svg(source_path, output_path, figure, output, orientation, g
             source_error = str(exc)
     if source_error:
         add("source_svg_xml", False, {"error": source_error})
+    preserve_nodes = figure.get("preserve_nodes")
+    topology = None
+    if preserve_nodes is True or isinstance(preserve_nodes, list) or (
+            isinstance(preserve_nodes, int) and not isinstance(preserve_nodes, bool)):
+        if source_root is None:
+            add("scientific_topology", False,
+                {"error": "preserve_nodes requires a valid source SVG and generated SVG for real topology comparison",
+                 "source_actual_node_count": None, "output_actual_node_count": None,
+                 "declared_node_count": figure.get("node_count"),
+                 "declared_node_count_compared_to_xml_count": False})
+        else:
+            topology = compare_scientific_topology(source_root, root, figure.get("node_count"))
+            add("scientific_topology", topology["pass"], topology["measured"],
+                "Every visible graphic keeps its order, id, tag and geometry signature; marker direction is also preserved. "
+                "Style may change. actual_node_count is measured from the render tree and is deliberately not equated with declared node_count.")
     source_texts = svg_texts(source_root) if source_root is not None else []
     output_texts = svg_texts(root)
     if source_root is not None:
@@ -742,6 +1014,13 @@ def audit_generated_svg(source_path, output_path, figure, output, orientation, g
     if figure.get("enforce_svg_style") is True or output.get("enforce_svg_style") is True:
         checks.extend(svg_style_checks(root, global_style, figure, output))
     series_metrics.update(svg_series_style_metrics(source_root, root))
+    if topology is not None:
+        series_metrics.update({
+            "source_actual_node_count": topology["source"]["actual_node_count"],
+            "output_actual_node_count": topology["output"]["actual_node_count"],
+            "source_marked_connector_count": topology["source"]["marked_connector_count"],
+            "output_marked_connector_count": topology["output"]["marked_connector_count"],
+        })
     if preserve_ids not in (None, False):
         series_metrics["preserve_id_geometry_difference_count"] = len(geometry_differences)
     return {"path": output_path, "sha256": output_hash, "checks": checks,
@@ -834,8 +1113,12 @@ def build_series_summary(figure_reports, asset_declarations, global_style):
          "measured": {"svg_count": len(svg_records),
                       "required_fields": ["svg_sha256", "visible_fonts", "colors", "stroke_widths",
                                            "source_visible_text_count", "output_visible_text_count",
+                                           "source_actual_node_count", "output_actual_node_count",
+                                           "source_marked_connector_count", "output_marked_connector_count",
                                            "preserve_id_geometry_difference_count"]},
          "pass": all(record.get("svg_sha256") and record.get("output_visible_text_count") is not None
+                     and record.get("source_actual_node_count") is not None
+                     and record.get("output_actual_node_count") is not None
                      for record in svg_records)},
         {"name": "series_asset_hash_coverage", "required": True,
          "measured": asset_metrics, "pass": not missing,
@@ -1064,7 +1347,7 @@ def validate_registry(config_path, work):
         "figures": figure_reports,
         "errors": errors,
         "warnings": warnings + [
-            "Generated-SVG checks audit real XML/DOM features only; they do not prove scientific generation quality, mechanism fidelity, visual similarity, or actual node counts. Agent visual review remains required."
+            "Generated-SVG checks audit real XML/DOM visible instance counts and connector signatures; they do not prove scientific generation quality, mechanism fidelity, visual similarity, or semantic node counts in pixels. Declared node_count is not forced to equal XML elements. Agent visual review remains required."
         ],
     }
     return report
@@ -1142,6 +1425,16 @@ def _self_test():
         assert any(check["name"] == "text_remains_editable" and not check["pass"]
                    for check in hidden_bad["figures"][0]["artifacts"][0]["checks"])
         bad_cases.append(hidden_bad["errors"])
+        # preserve_nodes measures even an unidentified visible path; deleting it
+        # cannot hide behind the absence of an id or the declared node_count.
+        anonymous_path = "<path d='M0 0' fill='#112233' stroke='#112233' stroke-width='0.7'/>"
+        with open(output, "w", encoding="utf-8") as handle:
+            handle.write(inline_svg.replace(anonymous_path, ""))
+        topology_bad = validate_registry(config, tmp)
+        assert not topology_bad["all_pass"]
+        assert any(check["name"] == "scientific_topology" and not check["pass"]
+                   for check in topology_bad["figures"][0]["artifacts"][0]["checks"])
+        bad_cases.append(topology_bad["errors"])
         for path in (source, asset, output):
             with open(path, "w", encoding="utf-8") as handle:
                 handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path d='M0 0'/></svg>\n")
@@ -1167,6 +1460,7 @@ def _self_test():
             handle.write("restored")
         result = {"ok": True, "passing_case": True, "failing_cases_detected": len(bad_cases),
                   "series_metrics": True, "inline_style_precedence": True,
+                  "scientific_topology": True, "unidentified_node_deletion_detected": True,
                   "image_generation_claimed": False}
         print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

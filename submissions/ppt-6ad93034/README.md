@@ -82,7 +82,21 @@ python -B scripts/evidence_map.py --self-test
 | version | 缺版本，或 change_records/versions 不是对象数组 |
 | slide_count | slide_count 不一致或超过 max_slides/max_slide_count/page_limit 等上限 |
 
-退出码 0/1/2 分别表示全通过、验证失败、输入或 CLI 错误。JSON 含每页 ID、claim、source/locator/kinds/exists、figure、分类 checks、errors 和 `all_pass`。`scientific_content_verified` 固定为 false；结构通过不等于 claim 被文献支持，也不等于图表实际数据、视觉渲染正确。
+退出码 0/1/2 分别表示全通过、验证失败、输入或 CLI 错误。JSON 含每页 ID、claim、source/locator/kinds/exists、figure、分类 checks、errors 和 `all_pass`。
+
+### 真实 source content 与局部编辑
+
+- 每条 source 可声明 `page`、逐字 `evidence_quote`（兼容 `quote`/`verbatim_quote`）、可选 `claim_quote`、`expected_numbers`、`figure` 和 `table`；也可放在 `claim: {"text": ...}` 中继承。正式论文转 PPT 或任务声明 required evidence 时，顶层写 `"evidence_requirements": {"source_content": "required"}`。
+- TXT/MD/JSON 直接读取，PDF 用环境 `pdftotext` 提取并按 form-feed 分页。引文在空白归一化后精确包含；expected_numbers 只接受无逗号数字或合法千分位分组，可带符号、小数和指数；来源 token 也遵守同一语法。`1` 不匹配 `10`，合法 `1,234` 可匹配 `1234`；`1,2`、`12,34`、`1,234,56` 等非法期望值显式报 `invalid_number_syntax`，非法来源片段不会被拆成 `12` 等子串误配。其他错误码包括 `page_mismatch`、`quote_not_found`、`expected_numbers_missing`、`source_unsupported`。
+- 所有 quote/page/number/label 检查通过只得到来源级 `anchors_verified`。只有规范化后的完整 claim 文本出现在**同页** evidence quote 或显式 `claim_quote` 中，才得到 `claim_status=textually_supported`。仅锚点通过、paraphrase 或数字相关但未证明文字包含时为 `anchors_verified_semantics_unverified`；部分来源达到文字包含时为 `partially_textually_supported`；缺证据或不匹配为 `unsupported`/`unverified`。required evidence 非 `textually_supported` 必为 `all_pass=false`，现代可选计划也不能凭无关锚点取得 `all_pass=true`。
+- 对显式 `claim improves` 与 quote `did not improve` 的相反极性，报告 `negation_mismatch` 并失败。pdftotext 不可用是 `unexecuted`；无现代锚点的旧 fixture 保留 `legacy_structure_only` 和 warning，不能用于正式论文证据验收。
+- 可选 `narrative_checks` 使用显式 `page_map` 覆盖 problem/method/results/limitations/conclusion，并检查跨页重复 notes；缺证据为 `partial`，不从标题关键词机械推断科学叙事。局部修改必须同步保留这些映射与内容锚点。
+
+`source_content_verified`/`anchors_verified` 只表示声明锚点通过，`textual_support_verified` 只表示同页文字包含。报告、每页和每个来源均显式 `semantic_entailment=unverified`，即使文字包含也不证明语义蕴含、科学真实性、图表实际数据或视觉渲染正确；`scientific_content_verified` 固定为 false。图表 workbook 的数据绑定仍由 native_chart_checks 检查。
+
+### 回归数量与边界
+
+`tests/audit_buct_ppt.py` 有 **22 个测试方法**：三包共同跑 TXT/MD/JSON、真实 Matplotlib 两页 PDF+pdftotext、错页/错数字/缺引文、严格 claim 同页文字包含、显式 claim_quote、否定冲突、千分位/非法数字与来源 token、工具缺失 mock、required/legacy 与 narrative_checks；另有三包 slidetool self-test 和脚本哈希检查。真实 PDF 用例不是手写 pdftotext 输出；pdftotext 不可用时该真实集成用例会显式 skip，而缺失分支始终由 mock 覆盖，不能声称未执行的环境集成通过。
 
 ## 逐轮 diff 最小结构
 

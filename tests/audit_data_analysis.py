@@ -6,7 +6,9 @@ Run from bohrium/buct-p2:
   python -B tests/audit_data_analysis.py
 
 Only stdlib is required. Matplotlib is optional; assertions accept its honest
-fallback behaviour. No test writes into the submission package.
+fallback behaviour. NumPy/stdlib parity is asserted whenever NumPy is installed.
+The 15 unittest cases include large-offset, mixed-scale and fold-local-CV OLS.
+No test writes into the submission package.
 """
 from __future__ import annotations
 
@@ -213,6 +215,228 @@ class AnalysisAuditTests(unittest.TestCase):
         fit = result["results"]["regressions"][0]
         self.assertEqual((fit["slope"], fit["intercept"], fit["r2"], fit["slope_se"], fit["p_value"]),
                          (2.0, 1.0, 1.0, 0.0, 0.0))
+
+    def test_multivariate_exact_coefficients_vif_and_deterministic_cv(self):
+        rows = []
+        for i in range(36):
+            x1, x2 = float(i % 6), float((i * 2) % 7)
+            rows.append({"y": 1.0 + 2.0 * x1 + 3.0 * x2, "x1": x1, "x2": x2})
+        cleaned = {"columns": ["y", "x1", "x2"], "rows": rows}
+        fit = analyze.multivariate_ols(cleaned, "y", ["x1", "x2"], cv_folds=6, cv_seed=23)
+        self.assertEqual(fit["status"], "ok", json.dumps(fit, ensure_ascii=True))
+        estimates = {row["term"]: row["estimate"] for row in fit["coefficients"]}
+        self.assertAlmostEqual(estimates["(Intercept)"], 1.0, places=9)
+        self.assertAlmostEqual(estimates["x1"], 2.0, places=9)
+        self.assertAlmostEqual(estimates["x2"], 3.0, places=9)
+        self.assertAlmostEqual(fit["r2"], 1.0, places=12)
+        self.assertAlmostEqual(fit["adjusted_r2"], 1.0, places=12)
+        self.assertLess(fit["rmse"], 1e-9)
+        self.assertAlmostEqual(fit["cross_validation"]["r2"], 1.0, places=9)
+        self.assertLess(fit["cross_validation"]["rmse"], 1e-9)
+        self.assertEqual(fit["cross_validation"]["k"], 6)
+        self.assertEqual(fit["cross_validation"]["seed"], 23)
+        repeated = analyze.multivariate_ols(cleaned, "y", ["x1", "x2"], cv_folds=6, cv_seed=23)
+        self.assertEqual(fit["cross_validation"], repeated["cross_validation"])
+        correlation, _p, _n = analyze.pearson([row["x1"] for row in rows], [row["x2"] for row in rows])
+        expected_vif = 1.0 / (1.0 - correlation ** 2)
+        for name in ("x1", "x2"):
+            self.assertAlmostEqual(fit["vif"][name], expected_vif, places=8)
+            expected_standardized = estimates[name] * analyze.sd([row[name] for row in rows]) / analyze.sd([row["y"] for row in rows])
+            self.assertAlmostEqual(fit["standardized_coefficients"][name], expected_standardized, places=10)
+        stdlib = analyze.multivariate_ols(cleaned, "y", ["x1", "x2"], cv_folds=6, cv_seed=23, solver="stdlib")
+        self.assertTrue(stdlib["solver"].startswith("stdlib Gaussian"))
+        stdlib_estimates = {row["term"]: row["estimate"] for row in stdlib["coefficients"]}
+        for term in estimates:
+            self.assertAlmostEqual(stdlib_estimates[term], estimates[term], places=8)
+
+    def test_multivariate_excludes_collinear_constant_sparse_and_incomplete_rows(self):
+        rows = []
+        for i in range(40):
+            x1, x2 = float(i % 8), float((i * 3) % 11)
+            rows.append({"y": 1.0 + 2.0 * x1 + 3.0 * x2, "x1": x1, "x2": x2,
+                         "x_copy": 2.0 * x1, "constant": 4, "sparse": "NA", "note": "row"})
+        rows[7]["x2"] = "NA"
+        for i in range(4):
+            rows[i]["sparse"] = i + 1
+        cleaned = {"columns": ["y", "x1", "x2", "x_copy", "constant", "sparse"], "rows": rows}
+        fit = analyze.multivariate_ols(cleaned, "y", ["x1", "x2", "x_copy", "constant", "sparse"],
+                                       cv_folds=5, cv_seed=7, solver="stdlib")
+        self.assertEqual(fit["status"], "ok", json.dumps(fit, ensure_ascii=True))
+        self.assertEqual(fit["predictors"], ["x1", "x2"])
+        reasons = {row["predictor"]: row["reason"] for row in fit["excluded_predictors"]}
+        self.assertEqual(reasons["x_copy"], "collinear_with_earlier_predictors")
+        self.assertEqual(reasons["constant"], "constant_on_complete_cases")
+        self.assertEqual(reasons["sparse"], "high_missing_or_unusable")
+        self.assertEqual(fit["complete_case_exclusion"]["rows_excluded"], 1)
+        self.assertEqual(fit["complete_case_exclusion"]["excluded_source_rows_1based"], [8])
+        self.assertEqual(fit["n"], 39)
+        small_rows = []
+        for i, x2 in enumerate((0.0, 3.0, 2.0, 1.0)):
+            x1 = float(i)
+            small_rows.append({"y": 1.0 + 2.0 * x1 + 3.0 * x2, "x1": x1, "x2": x2})
+        too_small = analyze.multivariate_ols({"columns": ["y", "x1", "x2"], "rows": small_rows},
+                                             "y", ["x1", "x2"], cv_folds=0)
+        self.assertEqual(too_small["status"], "insufficient_complete_cases")
+        nonfinite_rows = [dict(row) for row in rows[:10]]
+        nonfinite_rows[0]["x1"] = "inf"
+        nonfinite = analyze.multivariate_ols({"columns": ["y", "x1", "x2"], "rows": nonfinite_rows},
+                                             "y", ["x1", "x2"], cv_folds=0)
+        self.assertIn(1, nonfinite["complete_case_exclusion"]["excluded_source_rows_1based"])
+
+    def test_multivariate_pipeline_requires_case_config_and_keeps_provenance(self):
+        input_dir, case_path = make_input(self.base, "multivariate")
+        with open(os.path.join(input_dir, "data.csv"), "w", encoding="utf-8") as handle:
+            handle.write("y,x1,x2\n")
+            for i in range(36):
+                x1, x2 = float(i % 6), float((i * 2) % 7)
+                handle.write("%s,%s,%s\n" % (1.0 + 2.0 * x1 + 3.0 * x2, x1, x2))
+        cleaned = analyze.clean_table(analyze.load_csv_like(os.path.join(input_dir, "data.csv")))
+        self.assertEqual(analyze.configured_multivariate_ols([cleaned], {}), [])
+        with open(case_path, encoding="utf-8") as handle:
+            case = json.load(handle)
+        case["multivariate_ols"] = {"name": "exact_fixture", "outcome": "y", "predictors": ["x1", "x2"],
+                                     "cv_folds": 6, "cv_seed": 11}
+        write_json(case_path, case)
+        result = analyze.run_pipeline(input_dir, case_path, os.path.join(self.base, "out"),
+                                      os.path.join(self.base, "work"), no_figures=True)
+        models = result["results"]["multivariate_regressions"]
+        self.assertEqual(len(models), 1)
+        self.assertEqual(models[0]["status"], "ok", json.dumps(models[0], ensure_ascii=True))
+        self.assertEqual((models[0]["table"], models[0]["source_file"]), ("data", "data.csv"))
+        self.assertEqual(models[0]["source"]["columns"], ["y", "x1", "x2"])
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "out", "tables", "multivariate_regressions.csv")))
+        self.assertTrue(any(item["path"] == "tables/multivariate_regressions.csv" for item in result["artifacts"]))
+        with open(os.path.join(self.base, "out", "report.md",), encoding="utf-8") as handle:
+            report = handle.read()
+        self.assertIn("case 显式配置的多变量 OLS", report)
+        self.assertIn("data.csv", report)
+        # Existing univariate output remains the original simple-OLS schema.
+        self.assertTrue(all("predictor" in row and "slope" in row for row in result["results"]["regressions"]))
+
+    def test_large_offset_ols_is_stable_in_stdlib_and_numpy(self):
+        x = [1e8 + i for i in range(10)]
+        y = [1 + 3 * i + 0.1 * (i % 2) for i in range(10)]
+        simple = analyze.ols(x, y)
+        self.assertAlmostEqual(simple["slope"], 3.003030303030303, places=12)
+        self.assertAlmostEqual(simple["r2"], 0.9999674171913008, places=14)
+        self.assertAlmostEqual(simple["intercept"], -300303029.26666665, delta=1e-4)
+        self.assertAlmostEqual(simple["slope_se"], 0.00606060606060606, places=12)
+
+        cleaned = {"columns": ["y", "x"], "rows": [{"x": a, "y": b} for a, b in zip(x, y)]}
+        solvers = ["stdlib"] + (["numpy"] if importlib.util.find_spec("numpy") else [])
+        fits = {}
+        for solver in solvers:
+            with self.subTest(solver=solver):
+                fit = analyze.multivariate_ols(cleaned, "y", ["x"], cv_folds=0, solver=solver)
+                self.assertEqual(fit["status"], "ok", json.dumps(fit, ensure_ascii=True))
+                coefficients = {row["term"]: row for row in fit["coefficients"]}
+                self.assertAlmostEqual(coefficients["x"]["estimate"], 3.003030303030303, places=11)
+                self.assertAlmostEqual(coefficients["(Intercept)"]["estimate"], -300303029.26666665, delta=1e-4)
+                self.assertAlmostEqual(coefficients["x"]["std_error"], simple["slope_se"], places=11)
+                self.assertAlmostEqual(fit["r2"], 0.9999674171913008, places=14)
+                self.assertAlmostEqual(fit["residual_standard_error"], 0.0550481882563186, places=12)
+                self.assertEqual(fit["selection"]["rank_tolerance"], 1e-12)
+                covariance = fit["coefficient_covariance"]
+                self.assertEqual(covariance["terms"], ["(Intercept)", "x"])
+                self.assertAlmostEqual(covariance["matrix"][1][1], coefficients["x"]["std_error"] ** 2, places=20)
+                fits[solver] = fit
+        if len(fits) == 2:
+            numpy_rows = {row["term"]: row for row in fits["numpy"]["coefficients"]}
+            stdlib_rows = {row["term"]: row for row in fits["stdlib"]["coefficients"]}
+            for term in ("(Intercept)", "x"):
+                self.assertAlmostEqual(numpy_rows[term]["estimate"], stdlib_rows[term]["estimate"], delta=1e-4)
+                self.assertAlmostEqual(numpy_rows[term]["std_error"], stdlib_rows[term]["std_error"], delta=1e-4)
+                self.assertAlmostEqual(numpy_rows[term]["p_value"], stdlib_rows[term]["p_value"], delta=1e-25)
+            self.assertAlmostEqual(fits["numpy"]["r2"], fits["stdlib"]["r2"], places=14)
+
+    def test_mixed_scale_coefficient_se_and_covariance_unit_reversal(self):
+        reference_rows, shifted_rows = [], []
+        for i in range(45):
+            count = float((i * 3) % 11)
+            noise = 0.07 * ((i % 5) - 2)
+            y = 1.25 + 2.5 * i - 4.0 * count + noise
+            reference_rows.append({"y": y, "x": float(i), "count": count})
+            shifted_rows.append({"y": y, "big_x": 1e8 + i, "tiny_count": 1e-6 * count})
+        reference_clean = {"columns": ["y", "x", "count"], "rows": reference_rows}
+        shifted_clean = {"columns": ["y", "big_x", "tiny_count"], "rows": shifted_rows}
+        solvers = ["stdlib"] + (["numpy"] if importlib.util.find_spec("numpy") else [])
+        for solver in solvers:
+            with self.subTest(solver=solver):
+                reference = analyze.multivariate_ols(reference_clean, "y", ["x", "count"], cv_folds=0, solver=solver)
+                shifted = analyze.multivariate_ols(shifted_clean, "y", ["big_x", "tiny_count"], cv_folds=0, solver=solver)
+                self.assertEqual(reference["status"], "ok")
+                self.assertEqual(shifted["status"], "ok", json.dumps(shifted, ensure_ascii=True))
+                ref = {row["term"]: row for row in reference["coefficients"]}
+                got = {row["term"]: row for row in shifted["coefficients"]}
+                expected_estimates = {
+                    "(Intercept)": ref["(Intercept)"]["estimate"] - 1e8 * ref["x"]["estimate"],
+                    "big_x": ref["x"]["estimate"],
+                    "tiny_count": 1e6 * ref["count"]["estimate"],
+                }
+                ref_cov = reference["coefficient_covariance"]["matrix"]
+                transform = [[1.0, -1e8, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1e6]]
+                expected_cov = [[math.fsum(transform[i][k] * ref_cov[k][j] for k in range(3))
+                                 for j in range(3)] for i in range(3)]
+                expected_cov = [[math.fsum(expected_cov[i][k] * transform[j][k] for k in range(3))
+                                 for j in range(3)] for i in range(3)]
+                expected_terms = ["(Intercept)", "big_x", "tiny_count"]
+                for j, term in enumerate(expected_terms):
+                    expected_se = math.sqrt(max(0.0, expected_cov[j][j]))
+                    self.assertAlmostEqual(got[term]["estimate"], expected_estimates[term],
+                                           delta=1e-7 * max(1.0, abs(expected_estimates[term])))
+                    self.assertAlmostEqual(got[term]["std_error"], expected_se,
+                                           delta=1e-7 * max(1.0, expected_se))
+                    self.assertAlmostEqual(got[term]["t"], expected_estimates[term] / expected_se,
+                                           delta=1e-6 * max(1.0, abs(expected_estimates[term] / expected_se)))
+                    expected_p = analyze.p_two_sided_t(expected_estimates[term] / expected_se, shifted["df_residual"])
+                    self.assertAlmostEqual(got[term]["p_value"], expected_p,
+                                           delta=1e-6 * max(1e-30, expected_p))
+                    for k in range(3):
+                        self.assertAlmostEqual(shifted["coefficient_covariance"]["matrix"][j][k], expected_cov[j][k],
+                                               delta=2e-7 * max(1.0, abs(expected_cov[j][k])))
+
+    def test_cv_scaling_is_training_local_and_solver_stable(self):
+        rows = []
+        for i in range(40):
+            count = float((i * 7) % 13)
+            rows.append({"big_x": 1e8 + i, "tiny_count": 1e-6 * count,
+                         "y": 2.0 + 3.0 * i + 4.0 * count + 0.1 * ((i % 3) - 1)})
+        cleaned = {"columns": ["y", "big_x", "tiny_count"], "rows": rows}
+        solvers = ["stdlib"] + (["numpy"] if importlib.util.find_spec("numpy") else [])
+        fits = {}
+        for solver in solvers:
+            with self.subTest(solver=solver):
+                fit = analyze.multivariate_ols(cleaned, "y", ["big_x", "tiny_count"],
+                                               cv_folds=5, cv_seed=19, solver=solver)
+                self.assertEqual(fit["status"], "ok", json.dumps(fit, ensure_ascii=True))
+                cv = fit["cross_validation"]
+                self.assertEqual(cv["status"], "ok", json.dumps(cv, ensure_ascii=True))
+                self.assertTrue(math.isfinite(cv["r2"]) and math.isfinite(cv["rmse"]))
+                saw_fold_specific_center = False
+                for fold in cv["folds"]:
+                    self.assertEqual(fold["status"], "ok")
+                    test = set(fold["test_indices_0based"])
+                    train = [i for i in range(len(rows)) if i not in test]
+                    for name in ("big_x", "tiny_count"):
+                        train_values = [rows[i][name] for i in train]
+                        expected_center = math.fsum(train_values) / len(train_values)
+                        expected_scale = math.sqrt(math.fsum((value - expected_center) ** 2 for value in train_values) / len(train_values))
+                        preprocessing = fold["preprocessing"]
+                        self.assertEqual(preprocessing["estimated_on"], "training fold only")
+                        self.assertAlmostEqual(preprocessing["centers"][name], expected_center,
+                                               delta=1e-12 * max(1.0, abs(expected_center)))
+                        self.assertAlmostEqual(preprocessing["scales"][name], expected_scale,
+                                               delta=1e-12 * max(1.0, abs(expected_scale)))
+                        if preprocessing["centers"][name] != fit["predictor_preprocessing"]["centers"][name]:
+                            saw_fold_specific_center = True
+                self.assertTrue(saw_fold_specific_center)
+                fits[solver] = cv
+        if len(fits) == 2:
+            self.assertAlmostEqual(fits["numpy"]["r2"], fits["stdlib"]["r2"], places=10)
+            self.assertAlmostEqual(fits["numpy"]["rmse"], fits["stdlib"]["rmse"], places=10)
+            for numpy_fold, stdlib_fold in zip(fits["numpy"]["folds"], fits["stdlib"]["folds"]):
+                self.assertEqual(numpy_fold["test_indices_0based"], stdlib_fold["test_indices_0based"])
+                self.assertAlmostEqual(numpy_fold["rmse"], stdlib_fold["rmse"], places=10)
 
     def test_zero_anova_f_has_unit_right_tail(self):
         self.assertEqual(analyze.p_f(0.0, 2, 10), 1.0)

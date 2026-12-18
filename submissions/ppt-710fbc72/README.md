@@ -72,7 +72,17 @@ python -B scripts/evidence_map.py validate --plan plan.json --root /input --out 
 
 未给 root 时 `exists=null`；给 root 后才检查本地文件。URL 不做本地文件检查。跨页重复引用同一来源是合理的，同页重复条目才报错。
 
-**all_pass 不是科学验证，也不是模板/渲染验证。`scientific_content_verified=false` 是固定边界。**
+### 内容验证契约（与格式审计独立）
+
+正式论文转 PPT 在顶层声明 `"evidence_requirements": {"source_content": "required"}`。source 或对象形式 claim 可提供 `page`/`locator`、逐字 `evidence_quote`（兼容 quote/verbatim_quote）、显式 `claim_quote`、`expected_numbers`、`figure` 和 `table`。TXT/MD/JSON 直接读取，PDF 调用环境 `pdftotext` 并按 form-feed 分页；引文规范化空白后精确包含。数字仅接受无逗号或合法千分位分组，可带符号/小数/指数；合法 `1,234` 可匹配 `1234`，`1,2`、`12,34`、`1,234,56` 等非法期望报 `invalid_number_syntax`，非法来源 token 不拆成子串误配。
+
+报告分别使用 `page_mismatch`、`quote_not_found`、`expected_numbers_missing`、`source_unsupported`。所有锚点通过只得到 `anchors_verified`；完整规范化 claim 出现在同页 evidence quote 或 claim_quote 才为 `textually_supported`。paraphrase/数字相关但未证明文字包含为 `anchors_verified_semantics_unverified`，部分来源文字支持为 `partially_textually_supported`，缺证据为 unsupported/unverified。required 及现代可选计划均不能凭无关锚点取得 all_pass=true。显式 improves 对 did not improve 报 `negation_mismatch` 并失败。pdftotext 不可用为 `unexecuted`；没有现代锚点的旧合成 fixture 为 `legacy_structure_only`+warning，不适用于正式论文验收。
+
+`narrative_checks` 可显式给出 problem/method/results/limitations/conclusion 的 `page_map`，并检查跨页重复 notes；无来源内容证据为 partial，不仅按页标题关键词推断科学叙事。`source_content_verified`/`anchors_verified` 只说明锚点通过，`textual_support_verified` 只说明同页文字包含。报告和每页显式 `semantic_entailment=unverified`；**all_pass 不证明语义或科学真实性，也不是模板/渲染验证；`scientific_content_verified=false` 是固定边界。**
+
+### 真实回归数量
+
+`tests/audit_buct_ppt.py` 共 **22 个测试方法**，三包分别运行结构/CLI、TXT/MD/JSON、严格同页 claim 文本支持、claim_quote、否定冲突、千分位与非法数字、required/legacy、narrative_checks 和 pdftotext 缺失 mock；真实集成测试用 Matplotlib 生成两页 PDF，再由环境 pdftotext 验证正确锚点及错页/错数字/缺引文失败。三包 evidence_map 必须 byte-identical，slidetool 未改。缺少 pdftotext 时真实集成用例明确 skip，不将 skip 或 unexecuted 记成内容通过。
 
 ## 全册格式审计清单
 

@@ -9,14 +9,18 @@ The final stdout object contains {"ok": true, ...} only when all tests pass.
 from __future__ import annotations
 
 import copy
+import hashlib
+import html
 import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -325,9 +329,188 @@ class StyleRegistryAudit(TempCase):
         report = style.validate_registry(path, self.tmp)
         self.assertFalse(report["all_pass"])
         self.assertTrue(any("empty" in error for error in report["errors"]))
+    def test_scientific_topology_deletes_unidentified_visible_path(self):
+        config = self.good_config()
+        config["figures"][0]["node_count"] = 99  # Declaration is not an XML element-count assertion.
+        with open(self.path("source.svg"), "r", encoding="utf-8") as handle:
+            source = handle.read()
+        with open(self.path("source.svg"), "w", encoding="utf-8") as handle:
+            handle.write(source.replace("</svg>", "<path d='M20 20L30 30'/></svg>"))
+        report = style.validate_registry(self.write_json("anonymous-node-deleted.json", config), self.tmp)
+        self.assertFalse(report["all_pass"])
+        check = next(check for check in report["figures"][0]["artifacts"][0]["checks"]
+                     if check["name"] == "scientific_topology")
+        self.assertFalse(check["pass"])
+        self.assertEqual(check["measured"]["source_actual_node_count"], 3)
+        self.assertEqual(check["measured"]["output_actual_node_count"], 2)
+        self.assertEqual(check["measured"]["declared_node_count"], 99)
+        self.assertFalse(check["measured"]["declared_node_count_compared_to_xml_count"])
+        self.assertEqual(check["measured"]["source"]["unidentified_visible_graphic_elements_by_tag"]["path"], 1)
+        self.assertNotIn("path", check["measured"]["output"]["unidentified_visible_graphic_elements_by_tag"])
+
+    def test_scientific_topology_rejects_arrow_marker_and_geometry_reversal(self):
+        config = self.good_config()
+        config["figures"][0]["preserve_ids"] = False  # Isolate the new topology check.
+        start = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'>"
+        defs = "<defs><marker id='arrow'><path d='M0 0L4 2L0 4Z' fill='#010203'/></marker></defs>"
+        title = "<text id='title' font-family='DejaVu Sans' fill='#010203'>H₂O</text>"
+        source = start + defs + "<path id='connector' d='M10 10L100 100' fill='none' stroke='#010203' stroke-width='0.6' marker-end='url(#arrow)'/>" + title + "</svg>"
+        for name in ("source.svg", "out.svg"):
+            with open(self.path(name), "w", encoding="utf-8") as handle:
+                handle.write(source)
+        for name, mutated in (
+            ("marker-direction", source.replace("marker-end", "marker-start")),
+            ("endpoint-direction", source.replace("M10 10L100 100", "M100 100L10 10")),
+        ):
+            with self.subTest(name=name):
+                with open(self.path("out.svg"), "w", encoding="utf-8") as handle:
+                    handle.write(mutated)
+                report = style.validate_registry(self.write_json(name + ".json", config), self.tmp)
+                check = next(check for check in report["figures"][0]["artifacts"][0]["checks"]
+                             if check["name"] == "scientific_topology")
+                self.assertFalse(check["pass"], json.dumps(check, ensure_ascii=False))
+                self.assertEqual(check["measured"]["source"]["marked_connector_count"], 1)
+                self.assertEqual(check["measured"]["output"]["marked_connector_count"], 1)
+                self.assertEqual(check["measured"]["source"]["connectors"][0]["id"], "connector")
+                self.assertEqual(check["measured"]["source"]["connectors"][0]["tag"], "path")
+                self.assertEqual(len(check["measured"]["source"]["connectors"][0]["geometry_sha256"]), 64)
+
+    def test_scientific_topology_style_change_and_defs_use_instances_pass(self):
+        config = self.good_config()
+        config["figures"][0]["preserve_ids"] = True
+        config["figures"][0]["node_count"] = 77
+        start = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'>"
+        source = (start + "<defs><path id='glyph' d='M0 0L5 5' fill='#010203'/></defs>"
+                  "<g><use id='instance' href='#glyph'/></g><g display='none'><rect width='20' height='20'/></g>"
+                  "<path id='node' d='M0 0L10 10' fill='#010203' stroke='#010203' stroke-width='0.6'/>"
+                  "<text id='title' font-family='DejaVu Sans' fill='#010203'>H₂O</text></svg>")
+        output = source.replace("id='glyph' d='M0 0L5 5' fill='#010203'",
+                                "id='glyph' d='M0 0L5 5' fill='#A0B0C0DD'")
+        output = output.replace("stroke-width='0.6'/>", "stroke-width='0.6' style='stroke-dasharray:2 1;fill:#A0B0C0DD'/>")
+        for name, content in (("source.svg", source), ("out.svg", output)):
+            with open(self.path(name), "w", encoding="utf-8") as handle:
+                handle.write(content)
+        report = style.validate_registry(self.write_json("same-topology-style.json", config), self.tmp)
+        self.assertTrue(report["all_pass"], json.dumps(report, ensure_ascii=False))
+        check = next(check for check in report["figures"][0]["artifacts"][0]["checks"]
+                     if check["name"] == "scientific_topology")
+        self.assertTrue(check["pass"])
+        self.assertEqual(check["measured"]["source_actual_node_count"], 4)
+        self.assertEqual(check["measured"]["output_actual_node_count"], 4)
+        self.assertEqual(check["measured"]["output"]["visible_graphic_elements_by_tag"],
+                         {"path": 2, "text": 1, "use": 1})
+    def test_scientific_topology_signs_every_visible_graphic_in_order(self):
+        config = self.good_config()
+        config["figures"][0]["preserve_ids"] = False
+        config["figures"][0]["preserve_text"] = False
+        start = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'>"
+        path = "<path id='node' d='M0 0L10 10' fill='#010203'/>"
+        rect = "<rect id='box' x='20' y='30' width='40' height='50' fill='#010203'/>"
+        source = start + path + rect + "</svg>"
+        for name in ("source.svg", "out.svg"):
+            with open(self.path(name), "w", encoding="utf-8") as handle:
+                handle.write(source)
+        good = style.validate_registry(self.write_json("all-graphic-good.json", config), self.tmp)
+        self.assertTrue(good["all_pass"], json.dumps(good, ensure_ascii=False))
+        topology = next(check for check in good["figures"][0]["artifacts"][0]["checks"]
+                        if check["name"] == "scientific_topology")
+        signatures = topology["measured"]["source"]["ordered_visible_graphic_signatures"]
+        self.assertEqual([(item["order"], item["id"], item["tag"]) for item in signatures],
+                         [(0, "node", "path"), (1, "box", "rect")])
+        self.assertTrue(all(len(item["geometry_sha256"]) == 64 for item in signatures))
+        variants = {
+            "same-id-path-moved": start + path.replace("M0 0L10 10", "M50 60L70 80") + rect + "</svg>",
+            "same-id-rect-moved": start + path + rect.replace("x='20'", "x='90'") + "</svg>",
+            "same-id-tag-replaced": start + "<rect id='node' x='0' y='0' width='10' height='10'/>" + rect + "</svg>",
+            "same-id-renamed": start + path.replace("id='node'", "id='other'") + rect + "</svg>",
+            "visible-order-reversed": start + rect + path + "</svg>",
+        }
+        for name, mutated in variants.items():
+            with self.subTest(mutation=name):
+                with open(self.path("out.svg"), "w", encoding="utf-8") as handle:
+                    handle.write(mutated)
+                report = style.validate_registry(self.write_json(name + ".json", config), self.tmp)
+                check = next(check for check in report["figures"][0]["artifacts"][0]["checks"]
+                             if check["name"] == "scientific_topology")
+                self.assertFalse(check["pass"], json.dumps(check, ensure_ascii=False))
+                self.assertTrue(any(item["field"] == "ordered_visible_graphic_signatures"
+                                    for item in check["measured"]["differences"]))
+        with open(self.path("out.svg"), "w", encoding="utf-8") as handle:
+            handle.write(source.replace("fill='#010203'", "fill='#A0B0C0DD' style='stroke-dasharray:2 1'"))
+        styled = style.validate_registry(self.write_json("all-graphic-style-only.json", config), self.tmp)
+        self.assertTrue(styled["all_pass"], json.dumps(styled, ensure_ascii=False))
+
+    def test_simple_css_cascade_hides_groups_without_topology_false_positive(self):
+        config = self.good_config()
+        config["figures"][0]["preserve_ids"] = ["node", "title"]
+        start = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='300' viewBox='0 0 200 300'>"
+        css = ("<style>g, .hidden { display:none } .visible { display:block } "
+               "#title { font-family:DejaVu Sans; visibility:visible } "
+               ".important-hidden { display:none !important }</style>")
+        visible = ("<path id='node' class='visible' d='M0 0L10 10' fill='#010203' stroke='#010203' stroke-width='0.6'/>"
+                   "<text id='title' class='hidden' style='display:inline' font-family='DejaVu Sans' fill='#010203'>H₂O</text>")
+        hidden_groups = ("<g class='hidden'><path id='unused-a' d='M1 1L2 2'/></g>"
+                         "<g class='important-hidden' style='display:inline'><rect id='unused-b' width='5' height='5'/></g>")
+        source = start + css + hidden_groups + visible + "</svg>"
+        output = start + css + visible + "</svg>"
+        for name, content in (("source.svg", source), ("out.svg", output)):
+            with open(self.path(name), "w", encoding="utf-8") as handle:
+                handle.write(content)
+        report = style.validate_registry(self.write_json("simple-css-hidden.json", config), self.tmp)
+        self.assertTrue(report["all_pass"], json.dumps(report, ensure_ascii=False))
+        check = next(check for check in report["figures"][0]["artifacts"][0]["checks"]
+                     if check["name"] == "scientific_topology")
+        self.assertEqual(check["measured"]["source_actual_node_count"], 2)
+        self.assertEqual(check["measured"]["output_actual_node_count"], 2)
 
 
 class LabelcheckAudit(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.measure_calls = []
+        self.measure_patcher = mock.patch.object(label, "measure_svg_text", side_effect=self.fake_verify_measurement)
+        self.measure_patcher.start()
+
+    def tearDown(self):
+        self.measure_patcher.stop()
+        super().tearDown()
+
+    def fake_verify_measurement(self, svg_path, plan_path=None, map_path=None, browser=None):
+        """Mock only the executor; verify must still call it with current SVG/map."""
+        mapping = label.read_json(map_path or plan_path)
+        mapping = mapping.get("target_element_map", mapping)
+        self.measure_calls.append({"svg": svg_path, "mapping": dict(mapping), "browser": browser})
+        root = label.ET.parse(svg_path).getroot()
+        raw_canvas = label.svg_canvas(root)
+        if len(raw_canvas) == 4:
+            canvas = dict(zip(("x", "y", "width", "height"), raw_canvas))
+        else:
+            canvas = {"x": 0, "y": 0, "width": raw_canvas[0], "height": raw_canvas[1]}
+        indexed = {element.get("id"): element for element in root.iter() if element.get("id")}
+        parents = {child: parent for parent in root.iter() for child in parent}
+        boxes = []
+        for index, (plan_id, element_id) in enumerate(mapping.items()):
+            element = indexed[element_id]
+            anchor_source = element
+            if element.get("x") is None and label.svg_local_tag(parents.get(element)) == "text":
+                anchor_source = parents[element]
+            try:
+                x = float(anchor_source.get("x", canvas["x"] + 5 + index * 100))
+                y = float(anchor_source.get("y", canvas["y"] + 5 + index * 50))
+            except ValueError:
+                x, y = canvas["x"] + 5 + index * 100, canvas["y"] + 5 + index * 50
+            raw_font = label.svg_inline_style(element).get("font-size", element.get("font-size", "10"))
+            try:
+                font_size = float(re.sub(r"(?:px|pt)$", "", raw_font))
+            except (ValueError, AttributeError):
+                font_size = 10
+            boxes.append({"plan_id": plan_id, "id": element_id, "element_id": element_id,
+                          "x": x, "y": y, "width": 50, "height": 15, "font_size": font_size})
+        return {"status": "success", "executed": True, "renderer_computed": True,
+                "browser_path": browser or "mock-verify-browser", "user_agent": "mock verify renderer",
+                "coordinate_space": "svg_user_units", "source_sha256": label.sha256_file(svg_path),
+                "target_element_map": dict(mapping), "canvas": canvas, "labels": boxes}
+
     def make_plan(self):
         case = {
             "case_id": "synthetic-label-audit", "target_languages": ["en"],
@@ -509,7 +692,7 @@ class LabelcheckAudit(TempCase):
         self.assertTrue(any(check["name"] == "artifact_evidence" and not check["pass"]
                             for check in report["artifact_checks"]))
 
-    def test_tspan_tail_is_non_target_and_empty_boxes_fail(self):
+    def test_tspan_tail_is_non_target_and_supplied_empty_boxes_are_ignored(self):
         plan = self.make_plan()
         with open(self.path("source-label.svg"), "w", encoding="utf-8") as handle:
             handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'>"
@@ -528,9 +711,9 @@ class LabelcheckAudit(TempCase):
         clean["target_element_map"] = {plan["labels"][0]["id"]: "title"}
         clean["label_boxes"] = []
         report = label.verify_plan(plan, clean)
-        self.assertFalse(report["pass"])
-        self.assertTrue(any(check["name"] == "label_box_bounds" and not check["pass"]
-                            for check in report["artifact_checks"]))
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        self.assertTrue(report["derived_label_boxes"])
+        self.assertTrue(all(box["source"] == "renderer_measurement" for box in report["derived_label_boxes"]))
 
     def test_nonzero_viewbox_origin_is_respected(self):
         plan = self.make_plan()
@@ -545,22 +728,24 @@ class LabelcheckAudit(TempCase):
         report = label.verify_plan(plan, observed)
         self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
 
-    def test_label_boxes_overlap_and_canvas_checks(self):
+    def test_supplied_label_boxes_cannot_create_or_hide_renderer_overlap(self):
         plan = self.make_plan()
         observed = self.observed(plan)
         observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
         observed["min_font_size"] = 8
         observed["label_boxes"] = [
             {"id": "title", "x": 5, "y": 5, "width": 80, "height": 15, "font_size": 10},
-            {"id": "axis", "x": 100, "y": 60, "width": 50, "height": 15, "font_size": 9},
+            {"id": "axis", "x": 75, "y": 10, "width": 50, "height": 15, "font_size": 4},
         ]
-        self.assertTrue(label.verify_plan(plan, observed)["pass"])
-        observed["label_boxes"][1].update({"x": 75, "y": 10})
         report = label.verify_plan(plan, observed)
-        self.assertFalse(report["pass"])
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        self.assertEqual(len(report["derived_label_boxes"]), 1)
+        self.assertEqual(report["derived_label_boxes"][0]["source"], "renderer_measurement")
         overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
-        self.assertFalse(overlap["pass"])
-        self.assertEqual(overlap["measured"]["overlap_pairs"][0]["ids"], ["title", "axis"])
+        self.assertTrue(overlap["pass"])
+        self.assertEqual(overlap["measured"]["source"], "renderer_measurement")
+        self.assertTrue(next(check for check in report["artifact_checks"]
+                             if check["name"] == "renderer_measurement")["measured"]["executed_by_verify"])
 
     def test_target_element_map_real_dom_adversaries_and_data_bbox_overlap(self):
         plan = self.make_plan()
@@ -637,20 +822,20 @@ class LabelcheckAudit(TempCase):
         overlap = label.verify_plan(two_plan, two_observed)
         self.assertFalse(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
         box_overlap = next(check for check in overlap["artifact_checks"] if check["name"] == "label_box_overlap")
-        self.assertEqual(box_overlap["measured"]["source"], "svg_data_bbox")
+        self.assertEqual(box_overlap["measured"]["source"], "renderer_measurement")
         self.assertEqual(box_overlap["measured"]["overlap_pairs"][0]["ids"], ["title-node", "axis-node"])
-        self.assertTrue(all(box["source"] == "svg_data_bbox" for box in overlap["derived_label_boxes"]))
+        self.assertTrue(all(box["source"] == "renderer_measurement" for box in overlap["derived_label_boxes"]))
         with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
             handle.write(two_edited.replace("x='45' y='20'", "x='105' y='65'")
                                     .replace("40 15 50 20", "100 60 50 20"))
         clean = label.verify_plan(two_plan, two_observed)
         self.assertTrue(clean["pass"], json.dumps(clean, ensure_ascii=False))
-        anchors = next(check for check in clean["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
-        self.assertTrue(anchors["pass"])
-        self.assertFalse(anchors["measured"]["renderer_computed"])
-        self.assertEqual(anchors["measured"]["duplicate_anchor_pairs"], [])
+        renderer = next(check for check in clean["artifact_checks"] if check["name"] == "renderer_measurement")
+        self.assertTrue(renderer["pass"])
+        self.assertTrue(renderer["measured"]["executed_by_verify"])
+        self.assertFalse(any(check["name"] == "svg_data_bbox_anchors" for check in clean["artifact_checks"]))
 
-    def test_data_bbox_requires_parseable_anchor_inside_declaration(self):
+    def test_data_bbox_and_anchors_are_informational_not_verify_box_sources(self):
         plan = self.make_plan()
         expected = plan["labels"][0]["expected"]
         observed = self.observed(plan)
@@ -659,23 +844,19 @@ class LabelcheckAudit(TempCase):
                     "<path id='curve' d='M0 0L10 10'/><text id='title' xml:lang='en' %s "
                     "font-size='10' data-bbox='10,10,50,20'>" + expected + "</text></svg>")
         for name, anchor in (("outside", "x='90' y='20'"), ("missing", ""),
-                             ("malformed", "x='not-a-number' y='20'")):
+                             ("malformed", "x='not-a-number' y='20'"), ("inside", "x='15' y='20'")):
             with self.subTest(anchor=name):
                 with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
                     handle.write(template % anchor)
                 report = label.verify_plan(plan, observed)
-                self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
-                check = next(check for check in report["artifact_checks"]
-                             if check["name"] == "svg_data_bbox_anchors")
-                self.assertFalse(check["pass"])
-                self.assertTrue(check["measured"]["failures"])
-                self.assertFalse(check["measured"]["renderer_computed"])
-        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
-            handle.write(template % "x='15' y='20'")
-        report = label.verify_plan(plan, observed)
-        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
-        check = next(check for check in report["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
-        self.assertTrue(check["measured"]["anchors"][0]["inside_declared_bbox"])
+                self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+                self.assertFalse(any(check["name"] == "svg_data_bbox_anchors"
+                                     for check in report["artifact_checks"]))
+                renderer = next(check for check in report["artifact_checks"]
+                                if check["name"] == "renderer_measurement")
+                self.assertTrue(renderer["measured"]["executed_by_verify"])
+                self.assertEqual(renderer["measured"]["supplied_data_bbox_role"],
+                                 "informational_only_not_used_for_audit")
 
     def test_coincident_direct_text_anchors_fail_despite_separate_boxes(self):
         case = {"case_id": "same-anchor-text", "target_language": "en", "replacements": [
@@ -698,11 +879,10 @@ class LabelcheckAudit(TempCase):
         report = label.verify_plan(plan, observed)
         self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
         overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
-        self.assertTrue(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
-        anchors = next(check for check in report["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
-        self.assertFalse(anchors["pass"])
-        self.assertEqual(len(anchors["measured"]["duplicate_anchor_pairs"]), 1)
-        self.assertTrue(all(item["inside_declared_bbox"] for item in anchors["measured"]["anchors"]))
+        self.assertFalse(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
+        self.assertEqual(overlap["measured"]["source"], "renderer_measurement")
+        self.assertEqual(overlap["measured"]["overlap_pairs"][0]["ids"], ["title-node", "axis-node"])
+        self.assertFalse(any(check["name"] == "svg_data_bbox_anchors" for check in report["artifact_checks"]))
 
     def test_coincident_tspan_parent_text_anchors_fail_despite_separate_boxes(self):
         case = {"case_id": "same-anchor-tspan", "target_language": "en", "replacements": [
@@ -725,14 +905,300 @@ class LabelcheckAudit(TempCase):
         report = label.verify_plan(plan, observed)
         self.assertFalse(report["pass"], json.dumps(report, ensure_ascii=False))
         overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
-        self.assertTrue(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
-        anchors = next(check for check in report["artifact_checks"] if check["name"] == "svg_data_bbox_anchors")
-        self.assertFalse(anchors["pass"])
-        self.assertEqual(len(anchors["measured"]["duplicate_anchor_pairs"]), 1)
-        self.assertTrue(all(item["inside_declared_bbox"] for item in anchors["measured"]["anchors"]))
-        self.assertEqual([(item["x_source_element_id"], item["y_source_element_id"])
-                          for item in anchors["measured"]["anchors"]],
-                         [("title-parent", "title-parent"), ("axis-parent", "axis-parent")])
+        self.assertFalse(overlap["pass"], json.dumps(overlap, ensure_ascii=False))
+        self.assertEqual(overlap["measured"]["source"], "renderer_measurement")
+        self.assertEqual(overlap["measured"]["overlap_pairs"][0]["ids"], ["title-node", "axis-node"])
+        self.assertFalse(any(check["name"] == "svg_data_bbox_anchors" for check in report["artifact_checks"]))
+
+    def test_simple_css_selectors_cascade_important_and_ancestor_visibility(self):
+        plan = self.make_plan()
+        expected = plan["labels"][0]["expected"]
+        observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
+        start = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/>"
+        css = ("<style>text, .hidden { display:none } #title { font-family:Class Font; } "
+               ".shown { display:inline } .forced { visibility:hidden !important }</style>")
+        visible = (start + css + "<g class='shown'><text id='title' class='hidden' xml:lang='en' "
+                   "style='display:inline;font-family:Inline Font' font-size='10'>" + expected + "</text></g></svg>")
+        for path, text in ((self.path("source-label.svg"), "old title"),
+                           (self.path("edited-label.svg"), expected)):
+            content = visible.replace(expected, text) if path.endswith("edited-label.svg") else visible.replace(expected, "old title")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(content)
+        report = label.verify_plan(plan, observed)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        dom = next(check for check in report["artifact_checks"] if check["name"] == "svg_target_text_dom")
+        self.assertEqual(dom["measured"]["labels"][0]["font_family"], "Inline Font")
+        # Inline normal display overrides the simple class rule, but an ancestor
+        # display:none still hides descendants and visibility:hidden !important wins.
+        hidden_ancestor = visible.replace("<g class='shown'>", "<g class='hidden'>")
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(hidden_ancestor)
+        report = label.verify_plan(plan, observed)
+        self.assertFalse(report["pass"])
+        self.assertFalse(next(check for check in report["artifact_checks"]
+                              if check["name"] == "svg_target_text_dom")["pass"])
+        forced = (visible.replace("class='hidden' xml:lang='en'", "class='forced' xml:lang='en'")
+                         .replace("style='display:inline;font-family:Inline Font'",
+                                  "style='visibility:visible;display:inline;font-family:Inline Font'"))
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(forced)
+        report = label.verify_plan(plan, observed)
+        self.assertFalse(report["pass"])
+        self.assertFalse(next(check for check in report["artifact_checks"]
+                              if check["name"] == "svg_target_text_dom")["pass"])
+
+    def test_verify_reexecutes_renderer_and_supplied_json_is_only_a_hint(self):
+        case = {"case_id": "renderer-priority", "target_language": "en", "replacements": [
+            {"id": "title-plan", "from": "old title", "to": "New title"},
+            {"id": "axis-plan", "from": "old axis", "to": "Axis label"},
+        ]}
+        plan = label.build_plan(self.write_json("renderer-priority-case.json", case))
+        with open(self.path("source-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/><text id='title-node'>old title</text><text id='axis-node'>old axis</text></svg>")
+        # Deliberately coincident declaration boxes with no anchors must not override
+        # valid real-browser boxes, nor trigger the lower-priority data-bbox audit.
+        edited = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L10 10'/>"
+                  "<text id='title-node' xml:lang='en' font-size='10' data-bbox='0,0,190,90'>New title</text>"
+                  "<text id='axis-node' xml:lang='en' font-size='10' data-bbox='0,0,190,90'>Axis label</text></svg>")
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(edited)
+        observed = self.observed(plan)
+        observed["target_element_map"] = {"title-plan": "title-node", "axis-plan": "axis-node"}
+        observed["target_element_ids"] = ["title-node", "axis-node"]
+        observed["label_boxes"] = [
+            {"id": "title-node", "x": 0, "y": 0, "width": 190, "height": 90, "font_size": 10},
+            {"id": "axis-node", "x": 0, "y": 0, "width": 190, "height": 90, "font_size": 10},
+        ]
+        measurement = {
+            "status": "success", "executed": True, "renderer_computed": True,
+            "browser_path": "mock-browser", "user_agent": "mock headless renderer",
+            "coordinate_space": "svg_user_units", "source_sha256": label.sha256_file(self.path("edited-label.svg")),
+            "target_element_map": observed["target_element_map"],
+            "canvas": {"x": 0, "y": 0, "width": 200, "height": 100},
+            "labels": [
+                {"plan_id": "title-plan", "id": "title-node", "x": 5, "y": 5, "width": 80, "height": 15, "font_size": 10},
+                {"plan_id": "axis-plan", "id": "axis-node", "x": 105, "y": 60, "width": 80, "height": 15, "font_size": 10},
+            ],
+        }
+        observed["renderer_measurement"] = measurement
+        report = label.verify_plan(plan, observed)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        self.assertTrue(all(box["source"] == "renderer_measurement" for box in report["derived_label_boxes"]))
+        overlap = next(check for check in report["artifact_checks"] if check["name"] == "label_box_overlap")
+        self.assertEqual(overlap["measured"]["source"], "renderer_measurement")
+        self.assertTrue(overlap["measured"]["renderer_computed"])
+        self.assertEqual(self.measure_calls[-1]["browser"], "mock-browser")
+        self.assertEqual(self.measure_calls[-1]["mapping"], observed["target_element_map"])
+        self.assertFalse(any(check["name"] == "svg_data_bbox_anchors" for check in report["artifact_checks"]))
+
+        mutations = []
+        wrong_hash = copy.deepcopy(observed)
+        wrong_hash["renderer_measurement"]["source_sha256"] = "0" * 64
+        mutations.append((wrong_hash, "renderer_measurement"))
+        wrong_canvas = copy.deepcopy(observed)
+        wrong_canvas["renderer_measurement"]["canvas"]["width"] = 400
+        mutations.append((wrong_canvas, "renderer_measurement"))
+        overlapping = copy.deepcopy(observed)
+        overlapping["renderer_measurement"]["labels"][1].update({"x": 5, "y": 5})
+        mutations.append((overlapping, "label_box_overlap"))
+        outside = copy.deepcopy(observed)
+        outside["renderer_measurement"]["labels"][1].update({"x": 190, "width": 30})
+        mutations.append((outside, "label_box_bounds"))
+        tiny = copy.deepcopy(observed)
+        tiny["renderer_measurement"]["labels"][0]["font_size"] = 4
+        mutations.append((tiny, "label_box_min_font_size"))
+        fresh_boxes = report["derived_label_boxes"]
+        for candidate, name in mutations:
+            with self.subTest(informational_mutation=name):
+                result = label.verify_plan(plan, candidate)
+                self.assertTrue(result["pass"], json.dumps(result, ensure_ascii=False))
+                self.assertEqual(result["derived_label_boxes"], fresh_boxes)
+                renderer = next(check for check in result["artifact_checks"]
+                                if check["name"] == "renderer_measurement")
+                self.assertTrue(renderer["measured"]["executed_by_verify"])
+                self.assertEqual(renderer["measured"]["supplied_evidence_role"],
+                                 "browser_configuration_hint_only")
+        unexecuted = copy.deepcopy(observed)
+        unexecuted["renderer_measurement"].update({"status": "unexecuted", "executed": False,
+                                                    "renderer_computed": False})
+        result = label.verify_plan(plan, unexecuted)
+        self.assertTrue(result["pass"], json.dumps(result, ensure_ascii=False))
+        # Perfect hand-written hash/map/canvas/boxes cannot replace execution.
+        with mock.patch.object(label, "measure_svg_text", side_effect=label.MeasurementError("forced executor failure")):
+            result = label.verify_plan(plan, observed)
+        self.assertFalse(result["pass"])
+        failed = next(check for check in result["artifact_checks"] if check["name"] == "renderer_measurement")
+        self.assertFalse(failed["pass"])
+        self.assertFalse(failed["measured"]["executed_by_verify"])
+        self.assertTrue(failed["measured"]["verify_invoked_measure_svg_text"])
+        self.assertIsNone(result["derived_label_boxes"])
+        forged_browser = copy.deepcopy(observed)
+        forged_browser["renderer_measurement"] = {"browser_path": self.path("forged-absent-edge.exe")}
+        def reject_forged_browser(*args, **kwargs):
+            self.assertEqual(kwargs.get("browser"), self.path("forged-absent-edge.exe"))
+            raise label.MeasurementError("no Chrome/Edge/Chromium browser found; measurement unexecuted")
+        with mock.patch.object(label, "measure_svg_text", side_effect=reject_forged_browser):
+            forged_result = label.verify_plan(plan, forged_browser)
+        self.assertFalse(forged_result["pass"])
+        self.assertEqual(next(check for check in forged_result["artifact_checks"]
+                              if check["name"] == "renderer_measurement")["measured"]["status"], "unexecuted")
+
+    def test_verify_remeasures_after_current_edited_svg_changes(self):
+        plan = self.make_plan()
+        observed = self.observed(plan)
+        observed["target_element_map"] = {plan["labels"][0]["id"]: "title"}
+        first = label.verify_plan(plan, observed)
+        self.assertTrue(first["pass"], json.dumps(first, ensure_ascii=False))
+        self.assertEqual(len(self.measure_calls), 1)
+        with open(self.path("edited-label.svg"), "r", encoding="utf-8") as handle:
+            edited = handle.read()
+        edited = edited.replace("xml:lang='en'", "xml:lang='en' x='50' y='20' font-size='10'")
+        with open(self.path("edited-label.svg"), "w", encoding="utf-8") as handle:
+            handle.write(edited)
+        second = label.verify_plan(plan, observed)
+        self.assertTrue(second["pass"], json.dumps(second, ensure_ascii=False))
+        self.assertEqual(len(self.measure_calls), 2)
+        self.assertEqual(self.measure_calls[-1]["svg"], observed["edited_svg"])
+        self.assertEqual(second["derived_label_boxes"][0]["x"], 50)
+        self.assertNotEqual(first["derived_label_boxes"], second["derived_label_boxes"])
+        renderer = next(check for check in second["artifact_checks"] if check["name"] == "renderer_measurement")
+        self.assertEqual(renderer["measured"]["source_sha256"], label.sha256_file(observed["edited_svg"]))
+        self.assertTrue(renderer["measured"]["executed_by_verify"])
+
+    def test_measure_svg_mock_browser_cli_path_evidence_and_temp_cleanup(self):
+        plan = self.make_plan()
+        mapping = {plan["labels"][0]["id"]: "title"}
+        map_path = self.write_json("renderer-map.json", mapping)
+        output_path = self.path("renderer-measurement.json")
+        svg_path = self.path("edited-label.svg")
+        with open(svg_path, "rb") as handle:
+            original_bytes = handle.read()
+        payload = {
+            "ok": True, "user_agent": "MockHeadlessChrome/1.0",
+            "canvas": {"x": 0, "y": 0, "width": 200, "height": 100, "coordinate_space": "svg_user_units"},
+            "labels": [{"plan_id": plan["labels"][0]["id"], "id": "title", "element_id": "title",
+                        "tag": "text", "x": 5, "y": 5, "width": 100, "height": 15, "font_size": 10,
+                        "bbox": {"x": 5, "y": 5, "width": 100, "height": 15},
+                        "client_rect": {"x": 5, "y": 5, "width": 100, "height": 15}}],
+        }
+        temporary_roots = []
+
+        def fake_run(command, **kwargs):
+            profile = next(item.split("=", 1)[1] for item in command if item.startswith("--user-data-dir="))
+            temporary = os.path.dirname(profile)
+            temporary_roots.append(temporary)
+            self.assertTrue(os.path.isfile(os.path.join(temporary, "measure.html")))
+            self.assertIn("--dump-dom", command)
+            return subprocess.CompletedProcess(command, 0,
+                stdout="<html><pre id=\"buct-measurement-result\">" + json.dumps(payload) + "</pre></html>", stderr="")
+
+        args = label.argparse.Namespace(svg=svg_path, plan=None, map=map_path, out=output_path,
+                                        browser="mock-chrome")
+        self.measure_patcher.stop()  # Exercise command_measure's real executor with a mocked browser process.
+        with mock.patch.object(label, "detect_browser", return_value="C:\\mock\\chrome.exe"), \
+                mock.patch.object(label.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(label.sys, "stdout", new=io.StringIO()):
+            self.assertEqual(label.command_measure(args), 0)
+        self.measure_patcher.start()
+        self.assertTrue(temporary_roots and not os.path.exists(temporary_roots[0]))
+        with open(svg_path, "rb") as handle:
+            self.assertEqual(handle.read(), original_bytes)
+        measurement = label.read_json(output_path)
+        self.assertTrue(measurement["renderer_computed"])
+        self.assertEqual(measurement["source_sha256"], hashlib.sha256(original_bytes).hexdigest())
+        observed = self.observed(plan)
+        observed["target_element_map"] = mapping
+        observed["renderer_measurement"] = output_path
+        report = label.verify_plan(plan, observed)
+        self.assertTrue(report["pass"], json.dumps(report, ensure_ascii=False))
+        renderer_check = next(check for check in report["artifact_checks"] if check["name"] == "renderer_measurement")
+        self.assertIsNone(renderer_check["measured"]["measurement_path"])
+        self.assertTrue(renderer_check["measured"]["executed_by_verify"])
+        self.assertEqual(renderer_check["measured"]["supplied_renderer_measurement"], "json_path")
+
+    def test_measure_svg_rebuilds_safe_dom_and_enforces_csp_network_flags(self):
+        plan = self.make_plan()
+        mapping = {plan["labels"][0]["id"]: "title"}
+        map_path = self.write_json("hostile-map.json", mapping)
+        svg_path = self.path("edited-label.svg")
+        hostile = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100' "
+                   "onload=\"fetch('http://127.0.0.1:8765/onload')\">"
+                   "<script>fetch('http://127.0.0.1:8765/script')</script>"
+                   "<foreignObject><body xmlns='http://www.w3.org/1999/xhtml' onload=\"fetch('http://127.0.0.1:8765/foreign')\"/></foreignObject>"
+                   "<image href='http://127.0.0.1:8765/external.png'/><image src='file:///secret-local.png'/>"
+                   "<style>@import url('http://127.0.0.1:8765/import.css'); "
+                   ".title { font-size:10px; background-image:url('http://127.0.0.1:8765/css.png') }</style>"
+                   "<text id='title' class='title' onmouseover=\"fetch('http://127.0.0.1:8765/event')\" "
+                   "style='font-family:DejaVu Sans;fill:url(http://127.0.0.1:8765/paint)'>H₂O</text></svg>")
+        with open(svg_path, "w", encoding="utf-8") as handle:
+            handle.write(hostile)
+        with open(svg_path, "rb") as handle:
+            original_bytes = handle.read()
+        payload = {"ok": True, "user_agent": "MockHeadlessEdge/1.0",
+                   "canvas": {"x": 0, "y": 0, "width": 200, "height": 100},
+                   "labels": [{"plan_id": plan["labels"][0]["id"], "id": "title", "element_id": "title",
+                               "x": 5, "y": 5, "width": 50, "height": 15, "font_size": 10}]}
+        captured = {}
+
+        def fake_run(command, **kwargs):
+            profile = next(item.split("=", 1)[1] for item in command if item.startswith("--user-data-dir="))
+            html_path = os.path.join(os.path.dirname(profile), "measure.html")
+            with open(html_path, "r", encoding="utf-8") as handle:
+                captured["document"] = handle.read()
+            captured["command"] = command
+            return subprocess.CompletedProcess(command, 0,
+                stdout="<html><pre id=\"buct-measurement-result\">" + json.dumps(payload) + "</pre></html>", stderr="")
+
+        output_path = self.path("hostile-measurement.json")
+        args = label.argparse.Namespace(svg=svg_path, plan=None, map=map_path,
+                                        out=output_path, browser="mock-edge")
+        self.measure_patcher.stop()
+        with mock.patch.object(label, "detect_browser", return_value="C:\\mock\\msedge.exe"), \
+                mock.patch.object(label.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(label.sys, "stdout", new=io.StringIO()):
+            self.assertEqual(label.command_measure(args), 0)
+        self.measure_patcher.start()
+        document = captured["document"]
+        self.assertEqual(document.count("<script>"), 1)
+        for forbidden in ("fetch(", "onload=", "onmouseover=", "foreignObject", "<image",
+                          "127.0.0.1", "secret-local.png", "@import", "url("):
+            self.assertNotIn(forbidden, document)
+        self.assertIn("H₂O", document)
+        for directive in ("default-src 'none'", "connect-src 'none'", "img-src 'none'",
+                          "font-src 'none'", "media-src 'none'", "object-src 'none'", "script-src 'sha256-"):
+            self.assertIn(html.escape(directive, quote=True), document)
+        self.assertNotIn("--allow-file-access-from-files", captured["command"])
+        self.assertIn("--disable-background-networking", captured["command"])
+        self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND", captured["command"])
+        measurement = label.read_json(output_path)
+        self.assertTrue(measurement["sanitization"]["safe_dom_rebuilt"])
+        self.assertGreaterEqual(measurement["sanitization"]["removed_elements_by_tag"].get("script", 0), 1)
+        self.assertGreaterEqual(measurement["sanitization"]["removed_attributes"]["event_on"], 2)
+        self.assertFalse(measurement["allow_file_access_from_files"])
+        with open(svg_path, "rb") as handle:
+            self.assertEqual(handle.read(), original_bytes)
+
+    def test_measure_svg_missing_browser_is_nonzero_and_unexecuted(self):
+        plan = self.make_plan()
+        map_path = self.write_json("missing-browser-map.json", {plan["labels"][0]["id"]: "title"})
+        svg_path = self.path("edited-label.svg")
+        with open(svg_path, "rb") as handle:
+            before = handle.read()
+        output_path = self.path("missing-browser-measurement.json")
+        script_path = os.path.join(ROOT, "submissions/challenge-f2630d48/scripts/labelcheck.py")
+        process = subprocess.run([sys.executable, "-B", script_path, "measure-svg", "--svg", svg_path,
+                                  "--map", map_path, "--out", output_path, "--browser", self.path("absent-browser.exe")],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        self.assertNotEqual(process.returncode, 0, process.stdout + process.stderr)
+        report = label.read_json(output_path)
+        self.assertEqual(report["status"], "unexecuted")
+        self.assertFalse(report["executed"])
+        self.assertFalse(report["renderer_computed"])
+        self.assertNotIn("labels", report)
+        self.assertEqual(report["source_sha256"], hashlib.sha256(before).hexdigest())
+        with open(svg_path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
 
     def test_invalid_plan_schema_cannot_be_ignored(self):
         plan = self.make_plan()

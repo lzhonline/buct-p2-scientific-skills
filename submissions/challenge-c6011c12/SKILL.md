@@ -1,6 +1,6 @@
 ---
 name: unified-scientific-figure-series
-description: G01 系列科研图素材与风格统一。用 series_style.json 锁定同一 reference、素材到阶段映射、palette/font/stroke/icon 规则，指导 Agent 调用真实图像生成或编辑工具逐图重制并视觉核对；对生成 SVG 实测 XML、方向、可编辑元素、文字保留、整幅栅格冒充及可选 id/文本/样式约束，交付可编辑 SVG、案例要求 PNG、asset_to_stage.json 与真实校验记录；脚本不冒充图像生成。
+description: G01 系列科研图素材与风格统一。用 series_style.json 锁定同一 reference、素材到阶段映射、palette/font/stroke/icon 规则，指导 Agent 调用真实图像生成或编辑工具逐图重制并视觉核对；对生成 SVG 实测 XML、方向、可编辑元素、文字保留、整幅栅格冒充及可选 id/文本/样式约束，preserve_nodes 时强制比较所有可见科学图形的顺序/ID/tag/几何签名、无 id 图形和 connector 箭头方向，交付可编辑 SVG、案例要求 PNG、asset_to_stage.json 与真实校验记录；脚本不冒充图像生成。
 ---
 
 # G01 系列科研图素材与风格统一
@@ -45,7 +45,7 @@ python /skills/weekly-skill/scripts/style_registry.py init --case /input/case.js
 2. 源为 SVG 时优先局部 DOM/矢量编辑：替换指定素材、palette、font、stroke、icon，不重排非目标节点；保留文本为文本，交付可编辑 SVG，不把整幅栅格图包进 SVG 冒充可编辑。
 3. 按案例要求真实导出 PNG；尺寸、方向与 SVG 一致。可用环境已有渲染器，记录工具、参数和来源；工具不可用时明确失败，不创建空文件充数。
 4. 生成 `/app/output/asset_to_stage.json`，记录每个对象的真实资产路径、stage、required、count 和使用图 id。路径应与注册表一致。
-5. **逐图视觉核对**：并排查看 source、共同 reference、编辑后 SVG 渲染和 PNG；逐项确认科学内容、节点数、连接/箭头、布局方向、对象数量、字体与颜色。记录通过项、遗留差异和修复轮次。生成 SVG 在注册表设置 `preserve_ids`、`preserve_text` 和 `enforce_svg_style:true`，由 `validate` 实测 XML/命名空间、方向、可编辑图形、逐条源文字保留、超画布或整幅位图冒充及指定 DOM/样式约束。保留 id 同时要求标签和几何/布局属性不变；样式检查包括全局字体、渐变 stop-color、paint server 引用和线宽。`display/visibility/opacity/font-size/font-family` 均按 CSS 优先级处理，同节点 inline style 优先于 presentation attribute，可继承属性采用最近的直接声明，避免双向误判。`node_count` 仍只验证声明，不能从像素证明节点数。
+5. **逐图视觉核对**：并排查看 source、共同 reference、编辑后 SVG 渲染和 PNG；逐项确认科学内容、节点数、连接/箭头、布局方向、对象数量、字体与颜色。记录通过项、遗留差异和修复轮次。生成 SVG 在注册表设置 `preserve_ids`、`preserve_text` 和 `enforce_svg_style:true`，由 `validate` 实测 XML/命名空间、方向、可编辑图形、逐条源文字保留、超画布或整幅位图冒充及指定 DOM/样式约束。`preserve_nodes:true` 的 `scientific_topology` 另强制比较源/输出**所有可见图形的顺序、id、tag、几何签名**、逐 tag/无 id 计数、可见 text 数和 marker-start/mid/end 方位；无 id path 删除、无 marker 的同 id path/rect 移动、tag/id 替换、顺序交换、端点反转或 marker 方位改变均失败，纯样式变化允许。defs 声明不直接重复计数，可见 use 及其实例按规则计数，隐藏组不计。保留 id 同时要求标签和几何/布局属性不变；样式检查包括全局字体、渐变 stop-color、paint server 引用和线宽。显隐/字体静态解析支持 `<style>` 的简单 tag/.class/#id 选择器、逗号、specificity、源码顺序与 `!important`，inline 覆盖普通 class/属性，祖先 display:none/opacity:0 隐藏后代；这不是完整浏览器 CSS 引擎，复杂选择器必须真实渲染复核。报告 actual node count 是真实 XML 可见实例计数，**不与声明 `node_count` 强行相等**，也不能代替像素/语义视觉验收。
 
 #### 每图必须执行的“生成 → 渲染 → 局部修复 → 复检”轮次
 
@@ -70,12 +70,13 @@ python /skills/weekly-skill/scripts/style_registry.py init --case /input/case.js
    必须消除这些已测问题：{failed_checks_json}。
    字体失败：只给可见 text/tspan 设置或继承 {font_family}，隐藏文字不算。
    id/几何失败：从源恢复对应标签和几何属性，不改其他节点。
+   scientific_topology 失败：恢复缺失的无 id/有 id 图形、connector 原几何与 marker-start/mid/end 方位，不只补声明计数。
    保留所有已通过检查；输出 {next_round_svg_path}，不得整图栅格化。
    ```
 
    `series_cross_figure_declared_sets` 中的数据颜色或线宽集合差异只是报告，不要把允许的数据色强行改成同色；若 `series_enforced_global_font` 失败，则必须逐图修复可见文字的真实 direct/inherited 字体声明。
 
-4. **复检并决定下一轮**：重新渲染 rNN+1，重新执行相同 `validate` 和人工视觉清单；确认旧失败已消失且没有新失败，记录本轮 SVG SHA-256、源/输出可见文字数、保留 id 几何差数及资产 hash 缺失/复用。未通过就仅针对新失败进入下一轮；达到真实通过后才把 `generated:true` 用于最终输出。工具不可用或轮次耗尽仍有问题时交付 `partial`，列出未决项。
+4. **复检并决定下一轮**：重新渲染 rNN+1，重新执行相同 `validate` 和人工视觉清单；确认旧失败已消失且没有新失败，记录本轮 SVG SHA-256、源/输出可见文字数、actual XML 实例数、marker connector 数、保留 id 几何差数及资产 hash 缺失/复用。未通过就仅针对新失败进入下一轮；达到真实通过后才把 `generated:true` 用于最终输出。工具不可用或轮次耗尽仍有问题时交付 `partial`，列出未决项。
 
 ### 4. 静态校验与最终交付
 
@@ -86,7 +87,7 @@ python /skills/weekly-skill/scripts/style_registry.py validate \
   --config /app/output/series_style.json --work /app/output
 ```
 
-它写 `/app/output/style_validation.json`，检查文件存在、路径不逃逸、必需对象/数量声明、HEX、重复 stage、已声明生成输出非空。`series_checks`/`series_metrics` 还逐 SVG 汇总 SHA-256、可见字体/颜色/线宽集合、源/输出可见文字数和保留 id 几何差数，并汇总资产 hash 复用与缺失；多图强制样式时逐图验证可见文字实际声明全局字体。跨图集合差异仅作报告，允许的数据颜色差异不会单独判失败。`all_pass=true` 不等于视觉或科学验收通过。
+它写 `/app/output/style_validation.json`，检查文件存在、路径不逃逸、必需对象/数量声明、HEX、重复 stage、已声明生成输出非空。`scientific_topology` 的 measured 保留源/输出 actual node counts、逐 tag/无 id 计数、可见文字、connector 与差异明细；`series_checks`/`series_metrics` 还逐 SVG 汇总 SHA-256、可见字体/颜色/线宽集合、源/输出可见文字数、actual 实例数、marker connector 数和保留 id 几何差数，并汇总资产 hash 复用与缺失；多图强制样式时逐图验证可见文字实际声明全局字体。跨图集合差异仅作报告，允许的数据颜色差异不会单独判失败，声明 node_count 不被拿来强行等同 XML 元素数。`all_pass=true` 不等于视觉或科学验收通过。
 
 `/app/work/results_bundle.json` 示例结构：
 
@@ -124,4 +125,4 @@ python -B /skills/weekly-skill/scripts/style_registry.py --self-test
 python -B /skills/weekly-skill/scripts/verify_contract.py --self-test
 ```
 
-自检使用临时合成有效/无效 SVG，验证注册表、路径边界、真实 XML/DOM 检查及 inline style 对显隐/字体属性的双向优先级，不代表正式图稿生成或视觉效果。
+自检使用临时合成有效/无效 SVG，验证注册表、路径边界、真实 XML/DOM、无 id 节点删除的 scientific_topology 拒绝，以及 inline style 对显隐/字体属性的双向优先级。仓库 figure audit 现为 **33 项**，另覆盖所有可见图形的顺序/id/tag/几何签名、无 marker 同 id 移动/替换，以及简单 CSS class 隐藏组删除不误报；不代表正式图稿生成或视觉效果。

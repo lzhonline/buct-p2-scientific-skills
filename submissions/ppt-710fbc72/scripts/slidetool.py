@@ -657,6 +657,28 @@ def native_chart_checks(pptx_path):
         members = set(package.namelist())
         chart_names = sorted(name for name in members
                              if re.match(r"^ppt/charts/chart[^/]*\.xml$", name))
+        referenced_charts = set()
+        for rel_name in sorted(name for name in members if name.endswith(".rels")):
+            try:
+                rel_root = ET.fromstring(package.read(rel_name))
+            except Exception:
+                # Other package audits report malformed relationship XML; only chart
+                # relationships are in scope for this check.
+                continue
+            source_dir = posixpath.dirname(posixpath.dirname(rel_name))
+            for rel in rel_root.findall("{%s}Relationship" % _PKG_REL_NS):
+                if not (rel.get("Type") or "").endswith("/chart"):
+                    continue
+                raw_target = urllib.parse.unquote(rel.get("Target") or "")
+                target = posixpath.normpath(raw_target.lstrip("/") if raw_target.startswith("/")
+                                            else posixpath.join(source_dir, raw_target))
+                referenced_charts.add(target)
+                if (rel.get("TargetMode") or "Internal").lower() != "internal":
+                    result["errors"].append("%s: chart relationship target is external" % rel_name)
+                elif target not in members:
+                    result["errors"].append("%s: referenced chart part %s is missing" % (rel_name, target))
+        result["referenced_chart_parts"] = sorted(referenced_charts)
+        chart_names = sorted(set(chart_names) | referenced_charts)
         result["chart_count"] = len(chart_names)
         if not chart_names:
             return result

@@ -68,17 +68,19 @@ python scripts/style_registry.py --self-test
 
 ## 验证范围
 
-真实检查包括 JSON 结构、图 id 唯一、源/参考/资产存在及 SHA-256、路径约束、方向、节点保留声明、对象 id/stage/required/count、同图 stage 冲突、palette 与相关颜色 HEX、生成输出非空。`generated:true` 的 SVG 还会解析真实 XML/DOM，验证命名空间、方向、可编辑图形元素、每条源文字精确保留、超画布或整幅位图冒充矢量，以及可选 `preserve_ids`、`preserve_text` 和 `enforce_svg_style`。保留 id 同时比较元素标签和几何/布局属性；样式检查覆盖实际全局字体、填充、描边、渐变 stop-color、paint server 引用及线宽。可见性与字体解析遵循 CSS 优先级：同节点 inline `style` 的 `display/visibility/opacity/font-size/font-family` 优先于 presentation attribute，`visibility/font-size/font-family` 采用最近的直接/继承声明，因此两种方向的覆盖都不会误判。响应式百分比 width/height 在有有效 viewBox 时允许。`extra_colors` 仅用于显式声明额外允许颜色，`allow_raster` 必须明确授权。输出含顶层 `all_pass`、`checks`、`series_checks`、`series_metrics`、`figures`、`errors` 和 `warnings`。
+真实检查包括 JSON 结构、图 id 唯一、源/参考/资产存在及 SHA-256、路径约束、方向、节点保留声明、对象 id/stage/required/count、同图 stage 冲突、palette 与相关颜色 HEX、生成输出非空。`generated:true` 的 SVG 还会解析真实 XML/DOM，验证命名空间、方向、可编辑图形元素、每条源文字精确保留、超画布或整幅位图冒充矢量，以及可选 `preserve_ids`、`preserve_text` 和 `enforce_svg_style`。`preserve_nodes:true` 强制 `scientific_topology`：对**每个可见科学图形**按渲染顺序记录 `order/id/tag/geometry_sha256`，并比较逐 tag/无 id 计数、可见 text 数和 marker-start/mid/end 方位。无 marker 的同 id path/rect 移动、同 id tag 替换、id 改名、可见顺序交换、无 id path 删除、connector 端点或 marker 方向反转均失败；fill、stroke、dasharray 等合法纯样式变化可通过。定义容器不在声明处重复计数；可见 `<use>` 自身计一次，其引用的可见图形每次实例化各计一次，隐藏组/实例不计，循环或坏引用明确失败。
+
+保留 id 同时比较元素标签和几何/布局属性；样式检查覆盖实际全局字体、填充、描边、渐变 stop-color、paint server 引用及线宽。可见性与字体解析支持 `<style>` 中简单 tag、`.class`、`#id` 选择器及逗号列表，按 specificity、源码顺序和 `!important` 做有限 cascade；同节点 inline `style` 优先于普通 class/属性规则，重要规则仍按重要性优先。`display:none/opacity:0` 的祖先隐藏后代，`visibility/font-size/font-family` 采用最近的有效直接/继承声明，因此删除 class 隐藏组不会造成可见拓扑误报。**这不是完整浏览器 CSS 引擎**：组合器、伪类、复杂选择器、at-rule 和完整 CSS 继承不在静态保证范围内，复杂样式必须真实渲染复核。响应式百分比 width/height 在有有效 viewBox 时允许。`extra_colors` 仅用于显式声明额外允许颜色，`allow_raster` 必须明确授权。输出含顶层 `all_pass`、`checks`、`series_checks`、`series_metrics`、`figures`、`errors` 和 `warnings`。
 
 ### 系列级真实汇总
 
-`series_metrics.svgs` 对每个实际生成且可进入 SVG 审计的输出记录 `figure_id`、路径、`svg_sha256`、`visible_fonts`、`colors`、`stroke_widths`（另有换算后的 `stroke_widths_pt`）、源/输出可见文字数，以及 `preserve_id_geometry_difference_count`。字体来自可见 text 按 CSS 优先级解析的 direct/inherited DOM 声明（inline 优先于属性），不是渲染器字体替换结果；保留 id 未启用时几何差数为 `null`，不会伪装成已测量。即使 XML 无效，也保留可取得的 SVG SHA-256 和失败状态。
+`series_metrics.svgs` 对每个实际生成且可进入 SVG 审计的输出记录 `figure_id`、路径、`svg_sha256`、`visible_fonts`、`colors`、`stroke_widths`（另有换算后的 `stroke_widths_pt`）、源/输出可见文字数、`source_actual_node_count`/`output_actual_node_count`、源/输出 marker connector 数，以及 `preserve_id_geometry_difference_count`。这里的 actual node count 是上述真实可见 XML 图形实例总数，**不会强行等于声明的 `node_count`**；声明仍只表示任务语义节点数。字体来自可见 text 按 CSS 优先级解析的 direct/inherited DOM 声明（inline 优先于属性），不是渲染器字体替换结果；保留 id 未启用时几何差数为 `null`，不会伪装成已测量。即使 XML 无效，也保留可取得的 SVG SHA-256 和失败状态。
 
 `series_metrics.cross_figure_declared_set_differences` 分别报告可见字体、颜色、线宽集合的 union/intersection、逐图缺失项与独有项。该差异报告是信息性的：**允许的数据颜色或线宽差异本身不会导致失败**。但当多张图启用 `enforce_svg_style:true` 时，`series_enforced_global_font` 要求每图每个可见文字节点都有 direct/inherited 全局字体声明，隐藏节点上的全局字体不能代替可见文字通过。
 
 `series_metrics.assets` 汇总所有声明的资产/源/参考/输出，列出必需但缺失或无法取得 hash 的 `missing`，并按内容 SHA-256 汇总 `hash_reuse`。复用同一资产或同内容资产是可见证据而非错误；缺失仍由原有严格路径检查和 `series_asset_hash_coverage` 拒绝。`series_checks` 与原有 `checks` 一并决定顶层 `all_pass`。
 
-真实边界：这些 DOM 检查能证明文件具有可解析的矢量结构及所声明的保留项，不能判断科学机制是否正确、像素里实际有几个节点、系列图视觉是否真正协调，也不能替代真实渲染和逐图视觉核对。
+真实边界：这些 DOM 检查能证明文件的可见 XML 实例数量、保留项以及各可见图形的顺序/id/tag/几何签名未漂移，不能判断科学机制是否正确、声明的语义节点是否在像素中可辨、系列图视觉是否真正协调，也不能替代真实渲染和逐图视觉核对。
 
 ## 最终结果
 

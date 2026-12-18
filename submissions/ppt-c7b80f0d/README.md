@@ -17,7 +17,7 @@ ppt-c7b80f0d/
     └── finalize_result.py    # 保留：诚实 partial 初始化与最终组装
 ```
 
-`slidetool.py` 负责可编辑演示稿构建与审计，`evidence_map.py` 负责论文页级证据检查；契约助手与 `agent-6aefb2fd` 一致。依赖 Python ≥3.9、python-pptx、Pillow；原生 chart/workbook 逐值核验另需 openpyxl，真实预览需 LibreOffice 和 pdftoppm，接触表需 Pillow。`evidence_map.py` 只用标准库。
+`slidetool.py` 负责可编辑演示稿构建与审计，`evidence_map.py` 负责论文页级证据检查与真实 source content verification；契约助手与 `agent-6aefb2fd` 一致。依赖 Python ≥3.9、python-pptx、Pillow；原生 chart/workbook 逐值核验另需 openpyxl，真实预览需 LibreOffice 和 pdftoppm，接触表需 Pillow。`evidence_map.py` 只用标准库；PDF 内容验证另调用环境 `pdftotext`，开发回归用 Matplotlib 生成真实 PDF。
 
 ## 推荐流水线
 
@@ -42,6 +42,7 @@ python -B scripts/slidetool.py render --pptx deck.pptx --outdir previews --dpi 1
     "max_slides": 3,
     "version": "v1.0"
   },
+  "evidence_requirements": {"source_content": "required"},
   "change_records": [
     {"version": "v1.0", "action": "restructure", "detail": "按问题—证据—边界重排，而非照搬论文目录"}
   ],
@@ -54,10 +55,10 @@ python -B scripts/slidetool.py render --pptx deck.pptx --outdir previews --dpi 1
       "bullets": [{"text": "缺口：低信号条件", "level": 0}],
       "claim": "论文解决的是低信号条件下的判别缺口",
       "sources": [
-        {"source": "paper.pdf", "locator": "PDF p.2, Introduction, Fig.1", "quote": "原文短句"}
+        {"source": "paper.pdf", "page": 2, "locator": "PDF p.2, Introduction, Fig.1", "evidence_quote": "论文解决的是低信号条件下的判别缺口", "figure": "Fig.1"}
       ],
       "evidence": [
-        {"source": "paper.pdf", "locator": "PDF p.2, Introduction, Fig.1", "quote": "原文短句"}
+        {"source": "paper.pdf", "page": 2, "locator": "PDF p.2, Introduction, Fig.1", "evidence_quote": "论文解决的是低信号条件下的判别缺口", "figure": "Fig.1"}
       ],
       "figure": {"path": "fig1.png", "origin": "paper_figure", "caption": "论文 Fig.1：低信号示例"},
       "notes": "先指向低信号区域，再解释为什么这个问题值得用后面的方法解决；不逐字读要点。"
@@ -69,8 +70,8 @@ python -B scripts/slidetool.py render --pptx deck.pptx --outdir previews --dpi 1
       "title": "结论仅适用于论文覆盖的样本范围",
       "bullets": ["外部样本尚未验证"],
       "claim": "当前证据不足以支持外推",
-      "sources": [{"source": "paper.pdf", "locator": "PDF p.9, Discussion, Section 4"}],
-      "evidence": [{"source": "paper.pdf", "locator": "PDF p.9, Discussion, Section 4"}],
+      "sources": [{"source": "paper.pdf", "page": 9, "locator": "PDF p.9, Discussion, Section 4", "evidence_quote": "当前证据不足以支持外推；外部样本尚未验证。"}],
+      "evidence": [{"source": "paper.pdf", "page": 9, "locator": "PDF p.9, Discussion, Section 4", "evidence_quote": "当前证据不足以支持外推；外部样本尚未验证。"}],
       "notes": "把限制转化为评审可追问的下一步实验，留出演示问答时间。"
     }
   ],
@@ -94,9 +95,14 @@ python -B scripts/evidence_map.py validate --plan /app/work/plan.json \
 - figure 必须有路径。论文/实验图需要图号来源；重绘/数据图需要数据文件或原图定位；示意图 caption 必须显式标“示意/概念/schematic”等，防止与实验结果混淆。
 - notes 与页面正文在归一化空白后完全相等时失败。更高层次的近似复读仍由 `slidetool audit` 的 Jaccard 检查提示。
 - 必须有 `meta.version` 或顶层 `version`；若提供 `change_records`/`versions`，必须是对象数组。`meta.slide_count` 必须等于页数；`max_slides`/`max_slide_count`/`page_limit` 等硬上限不得超出，Q&A 隐藏备答页不计入。
-- 退出码：0 为结构检查全通过，1 为存在检查错误，2 为 CLI/JSON/root 错误。输出包含逐页 claim、source 定位、文件存在性、分类 checks、错误列表及 `all_pass`。
+- 内容锚点可放在 source，或放在 `claim: {"text": ...}` 并由 source 继承。`quote`、`evidence_quote`、`verbatim_quote` 等价但在同一断言中不得漂移；可用显式 `claim_quote` 提供另一个同页逐字文本；`expected_numbers` 是需逐项存在的数值数组；`figure`/`table` 可用编号或完整标识。
+- TXT/MD/JSON 直接读取；PDF 通过环境 `pdftotext` 提取全部页并按 form-feed 分页。声明页不存在，或锚点实际在别的页，报 `page_mismatch`；全文无引文/数字分别报 `quote_not_found`/`expected_numbers_missing`；不支持的格式报 `source_unsupported`。数字仅接受无逗号或合法千分位分组，可带符号/小数/指数；合法 `1,234` 可匹配 `1234`，`1,2`、`12,34`、`1,234,56` 等非法期望报 `invalid_number_syntax`，非法来源 token 不拆成 `12` 等子串误配。
+- 全部声明锚点通过只得到来源级 `anchors_verified`。只有完整规范化 claim 文本出现在同页 evidence quote 或显式 claim_quote 中，才为 `claim_status=textually_supported`；paraphrase/数字相关但未证明文字包含为 `anchors_verified_semantics_unverified`；部分来源文字支持为 `partially_textually_supported`；已执行但不匹配为 `unsupported`，未读/缺锚点/工具未执行为 `unverified`。`source_content_verified`/`anchors_verified` 表示锚点全过，`textual_support_verified` 才表示全部 claim 文字支持。
+- 对显式 improves 与 did not improve 的相反极性，报 `negation_mismatch` 并失败。未声明现代内容字段的旧合成 fixture 保持 `legacy_structure_only` 并 warning；为兼容旧 smoke，单有旧 `quote` 且不处于 required/现代锚点计划也不视为已验证。正式论文转 PPT 必须将 `evidence_requirements.source_content` 设为 `required`，此时未达 textually_supported、未验证或 unexecuted 均使 `all_pass=false`；现代可选计划也不能凭无关锚点取得 all_pass=true。
+- 可选 `narrative_checks: {"paper_to_ppt": true, "page_map": {...}}` 要求 problem/method/results/limitations/conclusion 的显式页面映射并检查跨页重复 notes；不以标题关键词判定科学叙事，缺内容证据时 `status=partial`。
+- 退出码：0 为检查全通过，1 为存在检查错误，2 为 CLI/JSON/root 错误。可选内容提取失败只产生 warning，`validation_status=partial`，但绝不能据此声称内容通过。
 
-**边界：`scientific_content_verified` 永远为 `false`。all_pass 不验证引文确实支持 claim，不核验数值和因果，不证明渲染无溢出。科学核查与渲染核查必须由后续步骤完成。**
+**边界：报告和每页显式 `semantic_entailment=unverified`，`scientific_content_verified` 永远为 `false`。锚点通过只证明来源中出现相应文字/数字/标识；即使 claim 被同页 quote 完整包含，也只证明文本支持，不证明语义蕴含、科学真实性、因果或渲染无溢出。科学核查与视觉核查仍必须单独完成。**
 
 ## 论文重构检查表
 

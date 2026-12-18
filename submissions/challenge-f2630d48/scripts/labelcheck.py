@@ -7,18 +7,26 @@ from case.json, JSON task files, JSON fenced blocks, or explicit Markdown tables
 ``verify`` compares Unicode strings exactly.  Real SVG delivery requires
 ``target_element_map``; legacy ids/labels are retained for compatibility but cannot
 pass without the map. Text/language then come from the real edited SVG DOM and
-observed.labels cannot override them. Explicit data-bbox/bbox declarations can
-drive box checks only with validated target/parent-text x/y anchors; no rendered
-bounds, OCR, or edits are made.
+observed.labels cannot override them. ``measure-svg`` rebuilds a minimal text-only safe DOM and uses a real headless
+Chrome/Edge/Chromium with strict CSP/network lockdown to record
+getBoundingClientRect/getBBox and computed font styles. ``verify`` always invokes
+``measure_svg_text`` itself on the current edited SVG bytes and map; supplied
+renderer JSON is only a browser hint and supplied boxes/declarations are
+informational. Missing/forged browsers and execution failures fail verification.
+No OCR or image edits are made.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import html
 import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -281,6 +289,425 @@ def build_plan(case_value):
     }
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class MeasurementError(RuntimeError):
+    """A browser measurement was attempted but did not produce real boxes."""
+
+
+def detect_browser(requested=None):
+    """Find Chrome/Edge/Chromium without treating an unavailable browser as success."""
+    if requested:
+        expanded = os.path.expandvars(os.path.expanduser(str(requested)))
+        if os.path.isfile(expanded):
+            return os.path.abspath(expanded)
+        resolved = shutil.which(expanded)
+        return os.path.abspath(resolved) if resolved else None
+    candidates = []
+    for name in ("chrome.exe", "msedge.exe", "chromium.exe", "chrome", "microsoft-edge",
+                 "msedge", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        resolved = shutil.which(name)
+        if resolved:
+            candidates.append(resolved)
+    if os.name == "nt":
+        roots = [os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"),
+                 os.environ.get("LOCALAPPDATA")]
+        relative = (
+            ("Google", "Chrome", "Application", "chrome.exe"),
+            ("Microsoft", "Edge", "Application", "msedge.exe"),
+            ("Chromium", "Application", "chrome.exe"),
+        )
+        for root in roots:
+            if root:
+                candidates.extend(os.path.join(root, *parts) for parts in relative)
+        candidates.extend([
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        ])
+    else:
+        candidates.extend(("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
+                           "/opt/google/chrome/chrome", "/usr/bin/microsoft-edge"))
+    seen = set()
+    for candidate in candidates:
+        normalized = os.path.normcase(os.path.abspath(candidate))
+        if normalized not in seen and os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+        seen.add(normalized)
+    return None
+
+
+def measurement_mapping(plan_path=None, map_path=None):
+    source = read_json(map_path or plan_path)
+    if not isinstance(source, dict):
+        raise ValueError("plan/map JSON root must be an object")
+    if map_path:
+        mapping = source.get("target_element_map", source)
+    else:
+        mapping = source.get("target_element_map")
+        if mapping is None and isinstance(source.get("observed"), dict):
+            mapping = source["observed"].get("target_element_map")
+        if mapping is None:
+            # Explicit per-label element ids are accepted; plan id == SVG id is never guessed.
+            mapping = {record.get("id"): record.get("element_id", record.get("target_element_id"))
+                       for record in source.get("labels", []) if isinstance(record, dict) and
+                       (record.get("element_id") is not None or record.get("target_element_id") is not None)}
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError("measure-svg requires an explicit non-empty target_element_map in --plan or --map")
+    clean = {}
+    for label_id, element_id in mapping.items():
+        if not isinstance(label_id, str) or not label_id or not isinstance(element_id, str) or not element_id:
+            raise ValueError("target_element_map keys and values must be non-empty strings")
+        clean[label_id] = element_id
+    if len(set(clean.values())) != len(clean):
+        raise ValueError("target_element_map element ids must be unique")
+    if not map_path and isinstance(source.get("labels"), list) and source["labels"]:
+        expected = [record.get("id") for record in source["labels"] if isinstance(record, dict)]
+        if set(expected) != set(clean) or len(expected) != len(clean):
+            raise ValueError("target_element_map must cover every plan label exactly once")
+    return clean
+
+
+MEASUREMENT_SAFE_CSS_PROPERTIES = {
+    "font-family", "font-size", "font-style", "font-weight", "font-stretch",
+    "text-anchor", "dominant-baseline", "alignment-baseline", "baseline-shift",
+    "direction", "unicode-bidi", "letter-spacing", "word-spacing", "writing-mode",
+    "text-decoration", "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width",
+    "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit",
+    "stroke-dasharray", "stroke-dashoffset", "color", "opacity", "display", "visibility",
+    "transform", "transform-origin", "white-space",
+}
+MEASUREMENT_SAFE_ATTRIBUTES = MEASUREMENT_SAFE_CSS_PROPERTIES | {
+    "id", "class", "x", "y", "dx", "dy", "rotate", "textLength", "lengthAdjust",
+    "viewBox", "preserveAspectRatio", "width", "height", "lang", "role",
+}
+
+
+def unsafe_css_value(value):
+    """Conservatively reject network-capable or obfuscated CSS values."""
+    lowered = value.lower()
+    uncommented = re.sub(r"/\*.*?\*/", "", lowered, flags=re.S)
+    return (bool(re.search(r"url\s*\(|@import|expression\s*\(|javascript\s*:|-moz-binding|behavior\s*:", uncommented))
+            or "/*" in lowered or "*/" in lowered
+            or any(token in value for token in ("\\", "<", ">", "@")))
+
+
+def safe_measurement_declarations(text):
+    declarations = []
+    for name, declaration in css_declarations(text).items():
+        value = declaration["value"]
+        if name not in MEASUREMENT_SAFE_CSS_PROPERTIES or unsafe_css_value(value):
+            continue
+        declarations.append("%s:%s%s" % (name, value, "!important" if declaration["important"] else ""))
+    return ";".join(declarations)
+
+
+def sanitize_measurement_css(css):
+    """Retain only simple selectors and non-loading text/layout declarations."""
+    css = re.sub(r"/\*.*?\*/", "", css or "", flags=re.S)
+    safe_rules = []
+    rejected_rules = 0
+    for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css, re.S):
+        raw_selectors, body = match.groups()
+        selectors = [item.strip() for item in raw_selectors.split(",")]
+        declarations = safe_measurement_declarations(body)
+        if (not selectors or any(not SIMPLE_CSS_SELECTOR.fullmatch(item) for item in selectors)
+                or not declarations):
+            rejected_rules += 1
+            continue
+        safe_rules.append(",".join(selectors) + "{" + declarations + "}")
+    # Any residue outside simple rules (notably @import) is deliberately discarded.
+    return "\n".join(safe_rules), rejected_rules
+
+
+def sanitize_svg_for_measurement(inline_svg, mapping):
+    """Build a new text-only SVG DOM; never inject the untrusted source wholesale."""
+    try:
+        source_root = ET.fromstring(inline_svg)
+    except ET.ParseError as exc:
+        raise MeasurementError("invalid SVG XML: %s" % exc)
+    if svg_local_tag(source_root) != "svg":
+        raise MeasurementError("measurement source root must be SVG")
+    parents = {child: parent for parent in source_root.iter() for child in parent}
+    by_id = {}
+    for element in source_root.iter():
+        if element.get("id"):
+            by_id.setdefault(element.get("id"), []).append(element)
+    needed = {source_root}
+    for element_id in set(mapping.values()):
+        matches = by_id.get(element_id, [])
+        if len(matches) != 1:
+            raise MeasurementError("target element id %s must occur exactly once; got %d" %
+                                   (element_id, len(matches)))
+        target = matches[0]
+        if svg_local_tag(target) not in ("text", "tspan"):
+            raise MeasurementError("target element id %s must be text/tspan" % element_id)
+        current = target
+        while current is not None:
+            needed.add(current)
+            current = parents.get(current)
+        for descendant in target.iter():
+            if svg_local_tag(descendant) in ("text", "tspan"):
+                needed.add(descendant)
+    removed_elements = {}
+    removed_attributes = {"event_on": 0, "href_src": 0, "unsafe_or_unneeded": 0}
+    rejected_css_rules = 0
+
+    def removed(element):
+        tag = svg_local_tag(element) or "non-svg"
+        removed_elements[tag] = removed_elements.get(tag, 0) + 1
+
+    def copy_element(element, is_root=False):
+        tag = svg_local_tag(element)
+        if tag in ("script", "foreignObject"):
+            removed(element)
+            for child in element:
+                for descendant in child.iter():
+                    removed(descendant)
+            return None
+        if tag == "style":
+            safe_css, rejected = sanitize_measurement_css("".join(element.itertext()))
+            nonlocal rejected_css_rules
+            rejected_css_rules += rejected
+            if not safe_css:
+                removed(element)
+                return None
+            clean = ET.Element("style", {"type": "text/css"})
+            clean.text = safe_css
+            return clean
+        allowed = tag in ("g", "text", "tspan") or (is_root and tag == "svg")
+        if not allowed or element not in needed:
+            removed(element)
+            return None
+        attributes = {}
+        for raw_name, value in element.attrib.items():
+            name = raw_name.rsplit("}", 1)[-1]
+            if name.lower().startswith("on"):
+                removed_attributes["event_on"] += 1
+                continue
+            if name.lower() in ("href", "src"):
+                removed_attributes["href_src"] += 1
+                continue
+            if name not in MEASUREMENT_SAFE_ATTRIBUTES:
+                removed_attributes["unsafe_or_unneeded"] += 1
+                continue
+            attributes[name] = value
+        safe_style = safe_measurement_declarations(element.get("style", ""))
+        if safe_style:
+            attributes["style"] = safe_style
+        elif "style" in attributes:
+            del attributes["style"]
+        clean = ET.Element(tag, attributes)
+        clean.text = element.text
+        for child in element:
+            clean_child = copy_element(child)
+            if clean_child is not None:
+                clean_child.tail = child.tail
+                clean.append(clean_child)
+        return clean
+
+    safe_root = copy_element(source_root, is_root=True)
+    if safe_root is None:
+        raise MeasurementError("SVG sanitization removed the root")
+    safe_svg = ET.tostring(safe_root, encoding="unicode", short_empty_elements=True)
+    report = {
+        "source_untrusted": True, "safe_dom_rebuilt": True,
+        "retained_dom": "svg/g/text/tspan target ancestor chains and sanitized simple style rules only",
+        "removed_elements_by_tag": dict(sorted(removed_elements.items())),
+        "removed_attributes": removed_attributes, "rejected_css_rule_count": rejected_css_rules,
+        "external_resource_attributes_allowed": False, "event_attributes_allowed": False,
+        "sanitized_svg_sha256": hashlib.sha256(safe_svg.encode("utf-8")).hexdigest(),
+    }
+    return safe_svg, report
+
+
+def measure_svg_text(svg_path, plan_path=None, map_path=None, browser=None):
+    """Execute a real headless browser and return renderer-computed label boxes."""
+    mapping = measurement_mapping(plan_path, map_path)
+    browser_path = detect_browser(browser)
+    if not browser_path:
+        raise MeasurementError("no Chrome/Edge/Chromium browser found; measurement unexecuted")
+    source_path = os.path.abspath(svg_path)
+    source_hash = sha256_file(source_path)
+    with open(source_path, "r", encoding="utf-8-sig") as handle:
+        source_text = handle.read()
+    match = re.search(r"<svg(?:\s|>).*</svg\s*>", source_text, re.S | re.I)
+    if not match:
+        raise MeasurementError("--svg does not contain a complete inline SVG root")
+    inline_svg = match.group(0)
+    # Rebuild a minimal text-only DOM. The untrusted source is never assigned to
+    # innerHTML: scripts, active elements, event handlers and resource URLs are gone.
+    inline_svg, sanitization = sanitize_svg_for_measurement(match.group(0), mapping)
+    mapping_js = json.dumps(mapping, ensure_ascii=False).replace("</", "<\\/")
+    svg_js = json.dumps(inline_svg, ensure_ascii=False).replace("</", "<\\/")
+    script = r"""
+(function () {
+  var out = document.getElementById('buct-measurement-result');
+  function finish(value) { out.textContent = JSON.stringify(value); }
+  try {
+    var host = document.getElementById('svg-host');
+    host.innerHTML = __SVG_JSON__;
+    var root = host.querySelector('svg');
+    if (!root) { throw new Error('SVG root did not render'); }
+    var mapping = __MAP_JSON__;
+    var ctm = root.getScreenCTM();
+    if (!ctm) { throw new Error('root getScreenCTM is unavailable'); }
+    var inverse = ctm.inverse();
+    function userPoint(x, y) {
+      var p = new DOMPoint(x, y).matrixTransform(inverse);
+      return {x: p.x, y: p.y};
+    }
+    function userRect(rect) {
+      var points = [userPoint(rect.left, rect.top), userPoint(rect.right, rect.top),
+                    userPoint(rect.right, rect.bottom), userPoint(rect.left, rect.bottom)];
+      var xs = points.map(function (p) { return p.x; });
+      var ys = points.map(function (p) { return p.y; });
+      var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+      var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+      return {x: x0, y: y0, width: x1 - x0, height: y1 - y0};
+    }
+    function plainBox(box) {
+      return {x: box.x, y: box.y, width: box.width, height: box.height};
+    }
+    var rootRect = root.getBoundingClientRect();
+    var vb = root.viewBox && root.viewBox.baseVal;
+    var canvas = vb && vb.width > 0 && vb.height > 0 ?
+      {x: vb.x, y: vb.y, width: vb.width, height: vb.height} : userRect(rootRect);
+    canvas.coordinate_space = 'svg_user_units';
+    canvas.client_rect = {x: rootRect.left, y: rootRect.top, width: rootRect.width, height: rootRect.height};
+    var labels = [];
+    Object.keys(mapping).forEach(function (planId) {
+      var elementId = mapping[planId];
+      var matches = Array.prototype.filter.call(root.querySelectorAll('[id]'), function (el) {
+        return el.id === elementId;
+      });
+      if (matches.length !== 1) {
+        throw new Error('target element id ' + elementId + ' must occur exactly once; got ' + matches.length);
+      }
+      var el = matches[0];
+      if (el.tagName.toLowerCase() !== 'text' && el.tagName.toLowerCase() !== 'tspan') {
+        throw new Error('target element id ' + elementId + ' must be text/tspan');
+      }
+      var rect = el.getBoundingClientRect();
+      var box = el.getBBox();
+      var computed = window.getComputedStyle(el);
+      var rendered = userRect(rect);
+      var fontSize = parseFloat(computed.fontSize);
+      if (!(rendered.width > 0 && rendered.height > 0)) {
+        throw new Error('target element id ' + elementId + ' has empty renderer bounds');
+      }
+      if (!(fontSize > 0)) { throw new Error('target element id ' + elementId + ' has no positive computed font-size'); }
+      labels.push({plan_id: planId, id: elementId, element_id: elementId,
+        tag: el.tagName.toLowerCase(), x: rendered.x, y: rendered.y,
+        width: rendered.width, height: rendered.height,
+        font_size: fontSize, font_size_unit: 'px', font_family: computed.fontFamily,
+        bbox: plainBox(box),
+        client_rect: {x: rect.left, y: rect.top, width: rect.width, height: rect.height},
+        source: 'renderer_measurement', renderer_computed: true});
+    });
+    finish({ok: true, user_agent: navigator.userAgent, canvas: canvas, labels: labels});
+  } catch (error) {
+    finish({ok: false, error: String(error && error.message || error)});
+  }
+}());
+""".replace("__SVG_JSON__", svg_js).replace("__MAP_JSON__", mapping_js)
+    script_digest = base64.b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+    csp = ("default-src 'none'; script-src 'sha256-%s'; style-src 'unsafe-inline'; "
+           "img-src 'none'; font-src 'none'; connect-src 'none'; media-src 'none'; "
+           "object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; "
+           "base-uri 'none'; form-action 'none'" % script_digest)
+    document = ("<!doctype html><html><head><meta charset='utf-8'>"
+                "<meta http-equiv=\"Content-Security-Policy\" content=\"" + html.escape(csp, quote=True) + "\">"
+                "</head><body><div id='svg-host'></div><pre id='buct-measurement-result'></pre>"
+                "<script>" + script + "</script></body></html>")
+    with tempfile.TemporaryDirectory(prefix="labelcheck_measure_") as temporary:
+        html_path = os.path.join(temporary, "measure.html")
+        profile = os.path.join(temporary, "profile")
+        with open(html_path, "w", encoding="utf-8") as handle:
+            handle.write(document)
+        url = "file:///" + html_path.replace("\\", "/")
+        command = [browser_path, "--headless", "--disable-gpu", "--disable-extensions",
+                   "--disable-background-networking", "--disable-component-update", "--disable-sync",
+                   "--metrics-recording-only", "--no-pings", "--no-first-run", "--no-default-browser-check",
+                   "--host-resolver-rules=MAP * ~NOTFOUND", "--run-all-compositor-stages-before-draw",
+                   "--virtual-time-budget=2000", "--user-data-dir=" + profile,
+                   "--dump-dom", url]
+        try:
+            process = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+                                     timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise MeasurementError("headless browser execution failed: %s" % exc)
+        if process.returncode != 0:
+            raise MeasurementError("headless browser exited %d: %s" %
+                                   (process.returncode, (process.stderr or process.stdout)[-2000:]))
+        result_match = re.search(r"<pre\s+id=[\"']buct-measurement-result[\"'][^>]*>(.*?)</pre\s*>",
+                                 process.stdout, re.S | re.I)
+        if not result_match or not result_match.group(1).strip():
+            raise MeasurementError("headless --dump-dom contained no measurement result: %s" %
+                                   (process.stderr or process.stdout)[-2000:])
+        try:
+            payload = json.loads(html.unescape(result_match.group(1)))
+        except json.JSONDecodeError as exc:
+            raise MeasurementError("browser measurement result is not valid JSON: %s" % exc)
+        if not payload.get("ok"):
+            raise MeasurementError("browser could not measure SVG: %s" % payload.get("error", "unknown error"))
+        labels = payload.get("labels")
+        canvas = payload.get("canvas")
+        if not isinstance(labels, list) or len(labels) != len(mapping) or not isinstance(canvas, dict):
+            raise MeasurementError("browser returned incomplete labels/canvas")
+        return {
+            "schema_version": "1.0", "status": "success", "executed": True,
+            "renderer_computed": True, "renderer": "headless_browser",
+            "measurement_method": "getBoundingClientRect+getBBox+getComputedStyle",
+            "browser_path": browser_path, "user_agent": payload.get("user_agent"),
+            "source_svg": source_path, "source_sha256": source_hash,
+            "target_element_map": mapping, "canvas": canvas, "labels": labels,
+            "coordinate_space": "svg_user_units",
+            "sanitization": sanitization, "content_security_policy": csp,
+            "browser_network_flags": ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"],
+            "allow_file_access_from_files": False,
+            "note": "Only a rebuilt text-only sanitized SVG DOM is injected. Primary boxes are getBoundingClientRect corners transformed into root SVG user units; raw getBBox and client rectangles are retained per label.",
+        }
+
+
+def command_measure(args):
+    if os.path.realpath(os.path.abspath(args.out)) == os.path.realpath(os.path.abspath(args.svg)):
+        report = {"ok": False, "status": "failed", "executed": False,
+                  "renderer_computed": False, "error": "--out must not overwrite the read-only source SVG"}
+        print(json.dumps(report, ensure_ascii=True, indent=2))
+        return 2
+    source_hash = None
+    try:
+        source_hash = sha256_file(args.svg)
+    except OSError:
+        pass
+    try:
+        if not detect_browser(args.browser):
+            report = {"ok": False, "status": "unexecuted", "executed": False,
+                      "renderer_computed": False, "source_sha256": source_hash,
+                      "error": "no requested/auto-detected Chrome/Edge/Chromium browser is available"}
+            code = 1
+        else:
+            report = measure_svg_text(args.svg, args.plan, args.map, args.browser)
+            report["ok"] = True
+            code = 0
+    except Exception as exc:
+        report = {"ok": False, "status": "failed", "executed": True,
+                  "renderer_computed": False, "source_sha256": source_hash,
+                  "error": str(exc)}
+        code = 1
+    write_json(args.out, report)
+    print(json.dumps(report, ensure_ascii=True, indent=2))
+    return code
+
+
 def layout_check(observed, names):
     containers = [observed]
     for key in ("layout", "layout_checks", "checks"):
@@ -504,26 +931,101 @@ def non_target_svg_dom(path, target_ids):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest(), canvas
 
 
-def svg_inline_style(element):
+def css_declarations(text):
+    """Parse simple CSS declarations, retaining cascade importance."""
     declarations = {}
-    for item in element.get("style", "").split(";"):
-        if ":" in item:
-            name, value = item.split(":", 1)
-            declarations[name.strip().lower()] = value.strip()
+    for item in (text or "").split(";"):
+        if ":" not in item:
+            continue
+        name, value = item.split(":", 1)
+        name = name.strip().lower()
+        value = value.strip()
+        important = bool(re.search(r"\s*!important\s*$", value, re.I))
+        if important:
+            value = re.sub(r"\s*!important\s*$", "", value, flags=re.I).strip()
+        if re.fullmatch(r"[a-z][a-z0-9-]*", name) and value:
+            declarations[name] = {"value": value, "important": important}
     return declarations
 
 
-def svg_declaration(element, name):
-    """Inline style wins over the same element's presentation attribute."""
-    style = svg_inline_style(element)
-    return style[name] if name in style else element.get(name)
+def svg_inline_style(element):
+    return {name: item["value"] for name, item in css_declarations(element.get("style", "")).items()}
+
+
+SIMPLE_CSS_SELECTOR = re.compile(r"(?:[A-Za-z_][\w-]*|\.[\w-]+|#[\w-]+)\Z")
+
+
+class SVGStyleParents(dict):
+    """Parent map with a limited static CSS cascade, not a browser engine."""
+
+    def __init__(self, root):
+        super().__init__((child, parent) for parent in root.iter() for child in parent)
+        self.declarations = {}
+
+
+def simple_selector_specificity(selector, element):
+    if selector.startswith("#"):
+        return 100, element.get("id") == selector[1:]
+    if selector.startswith("."):
+        return 10, selector[1:] in (element.get("class") or "").split()
+    return 1, svg_local_tag(element) == selector
+
+
+def svg_style_parents(root):
+    """Resolve comma-separated tag/.class/#id rules, order and !important.
+
+    Complex selectors, external stylesheets and at-rules are intentionally outside
+    this static audit subset and require real browser rendering.
+    """
+    context = SVGStyleParents(root)
+    rules = []
+    order = 0
+    for style_element in (item for item in root.iter() if svg_local_tag(item) == "style"):
+        css = re.sub(r"/\*.*?\*/", "", "".join(style_element.itertext()), flags=re.S)
+        for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", css, re.S):
+            raw_selectors, body = match.groups()
+            declarations = css_declarations(body)
+            for raw_selector in raw_selectors.split(","):
+                selector = raw_selector.strip()
+                if SIMPLE_CSS_SELECTOR.fullmatch(selector):
+                    rules.append((selector, declarations, order))
+                    order += 1
+    for element in root.iter():
+        if svg_local_tag(element) == "style":
+            continue
+        candidates = {}
+        for name in ("display", "visibility", "opacity", "fill-opacity", "font-size", "font-family"):
+            if element.get(name) is not None:
+                candidates[name] = ({"value": element.get(name), "important": False}, (0, 0, 0, -1))
+        for selector, declarations, source_order in rules:
+            specificity, matches = simple_selector_specificity(selector, element)
+            if not matches:
+                continue
+            for name, declaration in declarations.items():
+                rank = (int(declaration["important"]), 0, specificity, source_order)
+                if name not in candidates or rank >= candidates[name][1]:
+                    candidates[name] = (declaration, rank)
+        for name, declaration in css_declarations(element.get("style", "")).items():
+            rank = (int(declaration["important"]), 1, 1000, 0)
+            if name not in candidates or rank >= candidates[name][1]:
+                candidates[name] = (declaration, rank)
+        context.declarations[element] = {name: item[0]["value"] for name, item in candidates.items()}
+    return context
+
+
+def svg_declaration(element, name, parents=None):
+    """Resolve presentation, supported author CSS and inline declarations."""
+    if parents is not None and element in getattr(parents, "declarations", {}):
+        return parents.declarations[element].get(name)
+    inline = css_declarations(element.get("style", "")).get(name)
+    return inline["value"] if inline else element.get(name)
 
 
 def inherited_svg_declaration(element, parents, name):
-    """Resolve a direct/inherited declaration with inline-style precedence."""
+    """Resolve the nearest effective direct/inherited declaration."""
     current = element
     while current is not None:
-        declaration = svg_declaration(current, name)
+        declaration = svg_declaration(current, name, parents)
         if declaration is not None:
             return declaration
         current = parents.get(current)
@@ -531,13 +1033,13 @@ def inherited_svg_declaration(element, parents, name):
 
 
 def svg_text_element_hidden(element, parents):
-    """Audit explicit SVG/XML hiding declarations, without claiming rendering."""
+    """Audit the supported static CSS/SVG hiding subset without claiming full CSS."""
     current = element
     while current is not None:
-        display = (svg_declaration(current, "display") or "").strip().lower()
+        display = (svg_declaration(current, "display", parents) or "").strip().lower()
         if display == "none" or "hidden" in current.attrib:
             return True
-        raw = svg_declaration(current, "opacity")
+        raw = svg_declaration(current, "opacity", parents)
         if raw is not None:
             try:
                 if float(raw) <= 0:
@@ -695,6 +1197,201 @@ def svg_text_anchor(element, parents):
     return record, errors
 
 
+def load_renderer_measurement(observed, expected, mapping, edited_path, dom_canvas):
+    """Validate real-browser evidence; invalid evidence never falls back to declarations."""
+    problems = []
+    raw_value = observed.get("renderer_measurement")
+    if isinstance(raw_value, str) and raw_value.strip():
+        measurement_path = os.path.abspath(raw_value)
+        try:
+            measurement = read_json(measurement_path)
+        except (OSError, ValueError) as exc:
+            measurement = {}
+            problems.append("cannot read renderer_measurement JSON: %s" % exc)
+    elif isinstance(raw_value, dict):
+        measurement_path = None
+        measurement = raw_value
+    else:
+        measurement_path = None
+        measurement = {}
+        problems.append("renderer_measurement must be a JSON path or inline object")
+    if not isinstance(measurement, dict):
+        measurement = {}
+        problems.append("renderer_measurement JSON root must be an object")
+    if measurement.get("renderer_computed") is not True or measurement.get("executed") is not True or \
+            measurement.get("status") != "success":
+        problems.append("renderer measurement must be executed successfully with renderer_computed=true")
+    for key in ("browser_path", "user_agent"):
+        if not isinstance(measurement.get(key), str) or not measurement.get(key).strip():
+            problems.append("renderer measurement needs non-empty %s" % key)
+    if measurement.get("coordinate_space") != "svg_user_units":
+        problems.append("renderer measurement coordinate_space must be svg_user_units")
+    actual_hash = sha256_file(edited_path) if edited_path else None
+    measured_hash = measurement.get("source_sha256")
+    if not isinstance(measured_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", measured_hash) or \
+            measured_hash.lower() != actual_hash:
+        problems.append("renderer source_sha256 does not match the current edited_svg bytes")
+    if measurement.get("target_element_map") != mapping:
+        problems.append("renderer target_element_map differs from observed target_element_map")
+
+    def finite(value):
+        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+    raw_canvas = measurement.get("canvas")
+    canvas = None
+    if not isinstance(raw_canvas, dict):
+        problems.append("renderer canvas must be an object")
+    else:
+        canvas = {}
+        for key in ("x", "y", "width", "height"):
+            value = raw_canvas.get(key)
+            if not finite(value):
+                problems.append("renderer canvas.%s must be finite" % key)
+            else:
+                canvas[key] = float(value)
+        if len(canvas) == 4 and (canvas["width"] <= 0 or canvas["height"] <= 0):
+            problems.append("renderer canvas width/height must be positive")
+    if canvas is not None and len(canvas) == 4 and dom_canvas is not None:
+        if len(dom_canvas) == 4:
+            expected_canvas = dict(zip(("x", "y", "width", "height"), dom_canvas))
+        elif len(dom_canvas) == 2:
+            expected_canvas = {"x": 0.0, "y": 0.0, "width": dom_canvas[0], "height": dom_canvas[1]}
+        else:
+            expected_canvas = None
+        if expected_canvas is None or any(not math.isclose(canvas[key], float(expected_canvas[key]), rel_tol=1e-6, abs_tol=1e-5)
+                                          for key in ("x", "y", "width", "height")):
+            problems.append("renderer canvas does not match edited SVG viewBox/width-height")
+
+    raw_labels = measurement.get("labels", measurement.get("boxes"))
+    if not isinstance(raw_labels, list):
+        raw_labels = []
+        problems.append("renderer labels/boxes must be an array")
+    boxes = []
+    seen_plan_ids = set()
+    seen_element_ids = set()
+    expected_by_id = {record["id"]: record for record in expected}
+    for index, record in enumerate(raw_labels):
+        if not isinstance(record, dict):
+            problems.append("renderer label %d is not an object" % index)
+            continue
+        plan_id = record.get("plan_id", record.get("label_id"))
+        element_id = record.get("element_id", record.get("id"))
+        if plan_id not in expected_by_id or not isinstance(element_id, str) or mapping.get(plan_id) != element_id:
+            problems.append("renderer label %d has an unknown or mismatched plan/element id" % index)
+            continue
+        if plan_id in seen_plan_ids or element_id in seen_element_ids:
+            problems.append("renderer label ids must be unique")
+            continue
+        seen_plan_ids.add(plan_id)
+        seen_element_ids.add(element_id)
+        box = {"id": element_id, "plan_id": plan_id, "source": "renderer_measurement",
+               "renderer_computed": True}
+        for key in ("x", "y", "width", "height", "font_size"):
+            value = record.get(key)
+            if not finite(value):
+                problems.append("renderer label %s.%s must be finite" % (plan_id, key))
+            else:
+                box[key] = float(value)
+        if box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+            problems.append("renderer label %s has non-positive bounds" % plan_id)
+        if box.get("font_size", 0) <= 0:
+            problems.append("renderer label %s has non-positive computed font_size" % plan_id)
+        if len(box) == 9:
+            boxes.append(box)
+    missing = sorted(set(expected_by_id) - seen_plan_ids)
+    extra = sorted(seen_plan_ids - set(expected_by_id))
+    if missing or extra or len(raw_labels) != len(expected_by_id):
+        problems.append("renderer measurement must contain every mapped label exactly once; missing=%r extra=%r" %
+                        (missing, extra))
+    measured = {
+        "source": "renderer_measurement",
+        "renderer_computed": measurement.get("renderer_computed") is True,
+        "executed": measurement.get("executed") is True,
+        "status": measurement.get("status"),
+        "measurement_path": measurement_path, "source_sha256": actual_hash,
+        "reported_source_sha256": measured_hash, "browser_path": measurement.get("browser_path"),
+        "user_agent": measurement.get("user_agent"), "canvas": canvas,
+        "target_element_map": measurement.get("target_element_map"),
+        "label_count": len(raw_labels), "boxes": boxes, "failures": problems,
+        "pass": not problems,
+        "priority": "internal validator for fresh verify-owned browser measurement only",
+    }
+    return (boxes if not problems else None), canvas, measured, problems
+
+
+def renderer_browser_hint(observed):
+    """Read only browser configuration from supplied evidence, never its boxes."""
+    direct = observed.get("browser")
+    if isinstance(direct, str) and direct.strip():
+        return direct
+    supplied = observed.get("renderer_measurement")
+    if isinstance(supplied, dict):
+        for key in ("browser_path", "browser"):
+            value = supplied.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    elif isinstance(supplied, str) and supplied.strip():
+        try:
+            record = read_json(os.path.abspath(supplied))
+            if isinstance(record, dict):
+                for key in ("browser_path", "browser"):
+                    value = record.get(key)
+                    if isinstance(value, str) and value.strip():
+                        return value
+        except (OSError, ValueError):
+            # Supplied measurement JSON is informational. A fresh browser run below
+            # remains mandatory and is the only source of audit boxes.
+            pass
+    return None
+
+
+def execute_renderer_for_verify(observed, expected, mapping, edited_path, dom_canvas):
+    """Verify-owned execution against current bytes; supplied JSON cannot pass this."""
+    browser_hint = renderer_browser_hint(observed)
+    supplied = observed.get("renderer_measurement")
+    supplied_kind = ("inline_object" if isinstance(supplied, dict) else
+                     "json_path" if isinstance(supplied, str) else "absent")
+    if not edited_path or not isinstance(mapping, dict) or not mapping or len(mapping) != len(expected):
+        return None, None, {
+            "source": "renderer_measurement", "renderer_computed": False, "executed": False,
+            "status": "unexecuted", "executed_by_verify": False,
+            "verify_invoked_measure_svg_text": False, "browser_path": browser_hint,
+            "supplied_renderer_measurement": supplied_kind,
+            "supplied_evidence_role": "browser_configuration_hint_only",
+            "boxes": [], "failures": ["fresh verification measurement needs a valid edited SVG and complete map"],
+            "pass": False,
+        }, ["fresh verification measurement needs a valid edited SVG and complete map"]
+    try:
+        with tempfile.TemporaryDirectory(prefix="labelcheck_verify_map_") as temporary:
+            map_path = os.path.join(temporary, "target_element_map.json")
+            write_json(map_path, mapping)
+            measurement = measure_svg_text(edited_path, map_path=map_path, browser=browser_hint)
+        boxes, canvas, measured, problems = load_renderer_measurement(
+            {"renderer_measurement": measurement}, expected, mapping, edited_path, dom_canvas)
+        measured.update({
+            "executed_by_verify": True, "verify_invoked_measure_svg_text": True,
+            "supplied_renderer_measurement": supplied_kind,
+            "supplied_evidence_role": "browser_configuration_hint_only",
+            "supplied_label_boxes_role": "informational_only" if "label_boxes" in observed else "absent",
+            "supplied_data_bbox_role": "informational_only_not_used_for_audit",
+            "priority": "fresh verify-owned measure_svg_text only; all supplied boxes/declarations are informational",
+        })
+        return boxes, canvas, measured, problems
+    except Exception as exc:
+        message = str(exc)
+        unexecuted = "no Chrome/Edge/Chromium" in message or "no requested/auto-detected" in message
+        measured = {
+            "source": "renderer_measurement", "renderer_computed": False,
+            "executed": not unexecuted, "status": "unexecuted" if unexecuted else "failed",
+            "executed_by_verify": False, "verify_invoked_measure_svg_text": True,
+            "browser_path": browser_hint, "supplied_renderer_measurement": supplied_kind,
+            "supplied_evidence_role": "browser_configuration_hint_only",
+            "supplied_label_boxes_role": "informational_only" if "label_boxes" in observed else "absent",
+            "boxes": [], "failures": [message], "pass": False,
+        }
+        return None, None, measured, ["verify could not execute real SVG text measurement: %s" % message]
+
+
 def extract_mapped_svg_labels(observed, expected):
     """Extract plan labels from the real edited DOM; observed.labels is not evidence here."""
     actual = {}
@@ -716,7 +1413,7 @@ def extract_mapped_svg_labels(observed, expected):
     indexed = {}
     parents = {}
     if root is not None:
-        parents = {child: parent for parent in root.iter() for child in parent}
+        parents = svg_style_parents(root)
         for element in root.iter():
             if element.get("id"):
                 indexed.setdefault(element.get("id"), []).append(element)
@@ -748,78 +1445,24 @@ def extract_mapped_svg_labels(observed, expected):
         attribute = "data-bbox" if element.get("data-bbox") is not None else "bbox" if element.get("bbox") is not None else None
         if attribute:
             bbox_attributes[label_id] = attribute
-    anchor_audit = None
-    if root is not None and elements and bbox_attributes:
-        if len(bbox_attributes) == len(expected) and len(elements) == len(expected):
-            candidate_boxes = []
-            boxes_by_label = {}
-            anchor_problems = []
-            anchors = []
-            for record in expected:
-                label_id = record["id"]
-                try:
-                    box, attribute = parse_svg_data_bbox(elements[label_id])
-                    boxes_by_label[label_id] = box
-                except ValueError as exc:
-                    problems.append(str(exc))
-                    continue
-                font_size = explicit_svg_font_size(elements[label_id], parents)
-                if font_size is not None:
-                    box["font_size"] = font_size
-                candidate_boxes.append(box)
-            for record in expected:
-                label_id = record["id"]
-                element = elements[label_id]
-                anchor, errors = svg_text_anchor(element, parents)
-                anchor["plan_id"] = label_id
-                anchor["inside_declared_bbox"] = None
-                anchor_problems.extend(errors)
-                box = boxes_by_label.get(label_id)
-                if box is not None and anchor["x"] is not None and anchor["y"] is not None:
-                    inside = (box["x"] - 1e-9 <= anchor["x"] <= box["x"] + box["width"] + 1e-9 and
-                              box["y"] - 1e-9 <= anchor["y"] <= box["y"] + box["height"] + 1e-9)
-                    anchor["inside_declared_bbox"] = inside
-                    if not inside:
-                        anchor_problems.append(
-                            "target id %r x/y anchor (%s,%s) is outside its declared %s bbox" %
-                            (element.get("id"), anchor["x"], anchor["y"],
-                             "data-bbox" if element.get("data-bbox") is not None else "bbox"))
-                anchors.append(anchor)
-            duplicate_pairs = []
-            for left_index, left in enumerate(anchors):
-                if left["x"] is None or left["y"] is None:
-                    continue
-                for right in anchors[left_index + 1:]:
-                    if right["x"] is None or right["y"] is None:
-                        continue
-                    if math.isclose(left["x"], right["x"], rel_tol=0, abs_tol=1e-9) and \
-                            math.isclose(left["y"], right["y"], rel_tol=0, abs_tol=1e-9):
-                        pair = {"ids": [left["element_id"], right["element_id"]],
-                                "x": left["x"], "y": left["y"]}
-                        duplicate_pairs.append(pair)
-                        anchor_problems.append(
-                            "target ids %r and %r share the same x/y anchor (%s,%s); separate data-bbox declarations cannot conceal coincident text anchors" %
-                            (left["element_id"], right["element_id"], left["x"], left["y"]))
-            if len(candidate_boxes) == len(expected):
-                derived_boxes = candidate_boxes
-            anchor_audit = {
-                "source": "edited_svg_dom_x_y", "renderer_computed": False,
-                "anchors": anchors, "duplicate_anchor_pairs": duplicate_pairs,
-                "failures": anchor_problems, "pass": not anchor_problems,
-                "note": "x/y are explicit SVG DOM anchors from each target text/tspan or its parent text, not renderer-computed glyph bounds.",
-            }
-            problems.extend(anchor_problems)
-        elif "label_boxes" not in observed:
-            problems.append("data-bbox/bbox must be present on every mapped target for automatic boxes; otherwise Agent must provide label_boxes")
+    renderer_boxes, renderer_canvas, renderer_audit, renderer_problems = execute_renderer_for_verify(
+        observed, expected, mapping, edited_path, svg_canvas(root) if root is not None else None)
+    problems.extend(renderer_problems)
+    if renderer_boxes is not None:
+        derived_boxes = renderer_boxes
     measured = {
         "source": "edited_svg_real_dom", "edited_svg": edited_path,
         "target_element_map": mapping, "target_element_ids": target_ids,
         "labels": [{"plan_id": label_id, **value} for label_id, value in actual.items()],
         "derived_label_boxes": derived_boxes,
-        "svg_data_bbox_anchor_audit": anchor_audit,
-        "agent_label_boxes_superseded": derived_boxes is not None and "label_boxes" in observed,
+        "svg_data_bbox_anchor_audit": None,
+        "renderer_measurement_audit": renderer_audit,
+        "renderer_box_source": "renderer_measurement" if derived_boxes is not None else None,
+        "svg_data_bbox_superseded": bool(bbox_attributes),
+        "agent_label_boxes_superseded": "label_boxes" in observed,
+        "supplied_boxes_role": "informational_only",
         "errors": problems,
-        "note": "Text, xml:lang/lang, effective font-family and any x/y anchors come from the edited DOM. data-bbox/bbox is an explicit declaration, not a computed rendered bounding box.",
+        "note": "Text, xml:lang/lang and effective font-family come from the edited DOM. verify always invokes measure_svg_text on current edited bytes and the current map. Only those fresh renderer boxes are audited; supplied renderer JSON, data-bbox/bbox and Agent label_boxes are informational and cannot override or substitute for execution.",
     }
     return actual, derived_boxes, measured, problems
 
@@ -869,8 +1512,13 @@ def audit_label_boxes(observed, canvas):
     if not isinstance(raw, list) or not raw:
         raw = []
         problems.append("label_boxes must be a non-empty array when supplied")
-    derived = (observed.get("_label_boxes_derived_from_svg") is True and bool(raw) and
-               all(isinstance(record, dict) and record.get("source") == "svg_data_bbox" for record in raw))
+    derived_svg = (observed.get("_label_boxes_derived_from_svg") is True and bool(raw) and
+                   all(isinstance(record, dict) and record.get("source") == "svg_data_bbox" for record in raw))
+    derived_renderer = (observed.get("_label_boxes_derived_from_renderer") is True and bool(raw) and
+                        all(isinstance(record, dict) and record.get("source") == "renderer_measurement" and
+                            record.get("renderer_computed") is True for record in raw))
+    derived = derived_svg or derived_renderer
+    box_source = "renderer_measurement" if derived_renderer else "svg_data_bbox" if derived_svg else "agent"
     if canvas is None:
         problems.append("label_boxes require a measurable edited SVG viewBox/width-height or bitmap canvas")
     for index, record in enumerate(raw):
@@ -893,8 +1541,11 @@ def audit_label_boxes(observed, canvas):
             else:
                 box[key] = float(value)
         if derived:
-            box["source"] = "svg_data_bbox"
+            box["source"] = box_source
             box["bbox_attribute"] = record.get("bbox_attribute")
+            if derived_renderer:
+                box["plan_id"] = record.get("plan_id")
+                box["renderer_computed"] = True
         if len([key for key in required_keys if key in box]) == len(required_keys):
             boxes.append(box)
     ids = [box["id"] for box in boxes]
@@ -920,10 +1571,11 @@ def audit_label_boxes(observed, canvas):
                     box["y"] + box["height"] > y0 + canvas_height + 1e-9):
                 bounds_failures.append({"id": box["id"], "reason": "outside canvas", "canvas": list(canvas_bounds)})
     box_measured = {"canvas": list(canvas) if canvas else None,
-                    "source": "svg_data_bbox" if derived else "agent",
+                    "source": box_source, "renderer_computed": derived_renderer,
                     "boxes": boxes, "schema_errors": problems, "failures": bounds_failures}
     artifact_check(checks, errors, "label_box_bounds", not problems and not bounds_failures, box_measured,
-                   "svg_data_bbox boxes are explicit SVG declarations, not renderer-computed bounds." if derived else None)
+                   "Renderer-computed boxes use SVG user units." if derived_renderer else
+                   "svg_data_bbox boxes are explicit SVG declarations, not renderer-computed bounds." if derived_svg else None)
     overlaps = []
     for left_index, left in enumerate(boxes):
         for right in boxes[left_index + 1:]:
@@ -932,7 +1584,7 @@ def audit_label_boxes(observed, canvas):
             if overlap_width > 0 and overlap_height > 0:
                 overlaps.append({"ids": [left["id"], right["id"]], "overlap_width": overlap_width, "overlap_height": overlap_height})
     artifact_check(checks, errors, "label_box_overlap", not overlaps,
-                   {"source": "svg_data_bbox" if derived else "agent", "overlap_pairs": overlaps})
+                   {"source": box_source, "renderer_computed": derived_renderer, "overlap_pairs": overlaps})
     minimum = observed.get("min_font_size", 6.0)
     minimum_valid = not isinstance(minimum, bool) and isinstance(minimum, (int, float)) and math.isfinite(minimum) and minimum > 0
     # A bbox has no font-size information.  Only an explicit SVG font-size permits
@@ -942,13 +1594,14 @@ def audit_label_boxes(observed, canvas):
         too_small = [{"id": box["id"], "font_size": box["font_size"]} for box in boxes
                      if "font_size" in box and (box["font_size"] <= 0 or minimum_valid and box["font_size"] < minimum)]
         artifact_check(checks, errors, "label_box_min_font_size", minimum_valid and not too_small and not missing_sizes,
-                       {"minimum": minimum, "failures": too_small, "font_size_unavailable": missing_sizes})
+                       {"minimum": minimum, "source": box_source, "renderer_computed": derived_renderer,
+                        "failures": too_small, "font_size_unavailable": missing_sizes})
     return checks, errors
 
 
 def audit_real_artifacts(observed, expected_ids=None):
     bitmap_keys = {"source_image", "edited_image", "target_regions"}
-    svg_keys = {"source_svg", "edited_svg", "target_element_ids", "target_element_map"}
+    svg_keys = {"source_svg", "edited_svg", "target_element_ids", "target_element_map", "renderer_measurement"}
     has_bitmap = any(key in observed for key in bitmap_keys)
     has_svg = any(key in observed for key in svg_keys)
     checks, errors = [], []
@@ -1010,7 +1663,7 @@ def verify_plan(plan, observed):
     expected_duplicates = sorted({lid for lid in expected_ids if expected_ids.count(lid) > 1})
     expected_by_id = {record["id"]: record for record in valid_expected}
     svg_delivery = any(key in observed for key in
-                       ("source_svg", "edited_svg", "target_element_ids", "target_element_map"))
+                       ("source_svg", "edited_svg", "target_element_ids", "target_element_map", "renderer_measurement"))
     mapped_mode = "target_element_map" in observed
     effective_observed = observed
     mapped_measured = None
@@ -1018,10 +1671,14 @@ def verify_plan(plan, observed):
     duplicates = []
     if mapped_mode:
         actual, derived_boxes, mapped_measured, mapped_problems = extract_mapped_svg_labels(observed, valid_expected)
-        if derived_boxes is not None:
-            effective_observed = dict(observed)
+        # Mapped SVG boxes are always verify-owned, never Agent-supplied.
+        effective_observed = dict(observed)
+        if derived_boxes is None:
+            # Failed fresh execution is not permission to audit supplied boxes.
+            effective_observed.pop("label_boxes", None)
+        else:
             effective_observed["label_boxes"] = derived_boxes
-            effective_observed["_label_boxes_derived_from_svg"] = True
+            effective_observed["_label_boxes_derived_from_renderer"] = True
     else:
         raw_labels = observed.get("labels", observed.get("observed"))
         if isinstance(raw_labels, dict):
@@ -1106,10 +1763,10 @@ def verify_plan(plan, observed):
         artifact_check(artifact_checks, artifact_errors, "svg_target_text_dom",
                        not mapped_problems and len(actual) == len(expected_by_id), mapped_measured,
                        "Mapped labels must be unique, visible edited-SVG text/tspan elements; hidden/missing/duplicate ids fail.")
-        anchor_audit = (mapped_measured or {}).get("svg_data_bbox_anchor_audit")
-        if anchor_audit is not None:
-            artifact_check(artifact_checks, artifact_errors, "svg_data_bbox_anchors", anchor_audit["pass"], anchor_audit,
-                           "Every declared data-bbox/bbox must contain the actual target/parent-text x/y anchor; coincident anchors fail even when declared boxes are separate. No renderer-computed bounds are claimed.")
+        renderer_audit = (mapped_measured or {}).get("renderer_measurement_audit")
+        if renderer_audit is not None:
+            artifact_check(artifact_checks, artifact_errors, "renderer_measurement", renderer_audit["pass"], renderer_audit,
+                           "verify itself executes measure_svg_text on current edited SVG bytes and map. Supplied renderer JSON is only a browser hint; supplied boxes and data-bbox are informational and never used for audit.")
     errors.extend(artifact_errors)
     errors.extend(["missing labels: %s" % missing] if missing else [])
     errors.extend(["unexpected labels: %s" % unexpected] if unexpected else [])
@@ -1125,7 +1782,7 @@ def verify_plan(plan, observed):
                               "unverified_missing_target_element_map" if svg_delivery else "observed.labels"),
         "derived_label_boxes": (mapped_measured or {}).get("derived_label_boxes") if mapped_mode else None,
         "checks": checks, "artifact_checks": artifact_checks, "errors": errors,
-        "note": "Exact-text and Agent-observation audit plus real bitmap/SVG comparisons; real SVG delivery requires target_element_map. With the map, text/language and any svg_data_bbox boxes plus their explicit x/y anchor checks come from the edited DOM. No OCR, translation, rendering, image editing, or rendered-bbox computation was executed. Automated checks do not prove scientific quality.",
+        "note": "Exact-text and Agent-observation audit plus real bitmap/SVG comparisons; real SVG delivery requires target_element_map. Text/language come from the edited DOM. verify always re-executes measure_svg_text on current edited SVG bytes/map and audits only fresh boxes; supplied renderer JSON is a browser hint and all supplied boxes/declarations are informational. Missing/forged browser paths and execution failures fail verification. No OCR, translation, or image editing is performed. Automated checks do not prove scientific quality.",
     }
 
 
@@ -1143,6 +1800,10 @@ def command_verify(args):
         observed = read_json(args.observed)
         if not isinstance(plan, dict) or not isinstance(observed, dict):
             raise ValueError("plan and observed roots must be objects")
+        if isinstance(observed.get("renderer_measurement"), str) and not os.path.isabs(observed["renderer_measurement"]):
+            observed = dict(observed)
+            observed["renderer_measurement"] = os.path.join(os.path.dirname(os.path.abspath(args.observed)),
+                                                            observed["renderer_measurement"])
         audit = verify_plan(plan, observed)
     except Exception as exc:
         audit = {"pass": False, "checks": [{"name": "input", "required": True, "measured": None, "pass": False}],
@@ -1173,6 +1834,30 @@ def _self_test():
             handle.write("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L1 1'/><text id='title'>Control</text><text id='axis'>bad</text></svg>")
         clean_svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><path id='curve' d='M0 0L1 1'/><text id='title' xml:lang='en' x='10' y='10' font-size='10' data-bbox='5,5,90,15'>Control (n = 3)</text><text id='axis' xml:lang='en' x='110' y='65' font-size='10' data-bbox='105,60,80,15'>H₂O at 25 °C</text></svg>"
 
+        real_measure_svg_text = measure_svg_text
+
+        def mock_verify_measure(svg_path, plan_path=None, map_path=None, browser=None):
+            mapping = read_json(map_path or plan_path)
+            mapping = mapping.get("target_element_map", mapping)
+            root = ET.parse(svg_path).getroot()
+            dimensions = svg_canvas(root)
+            if len(dimensions) == 4:
+                canvas = dict(zip(("x", "y", "width", "height"), dimensions))
+            else:
+                canvas = {"x": 0.0, "y": 0.0, "width": dimensions[0], "height": dimensions[1]}
+            labels = []
+            for index, (plan_id, element_id) in enumerate(mapping.items()):
+                labels.append({"plan_id": plan_id, "id": element_id, "element_id": element_id,
+                               "x": canvas["x"] + 5 + index * 100, "y": canvas["y"] + 5 + index * 50,
+                               "width": 80, "height": 15, "font_size": 10})
+            return {"status": "success", "executed": True, "renderer_computed": True,
+                    "browser_path": browser or "mock-selftest-browser", "user_agent": "mock verify executor",
+                    "coordinate_space": "svg_user_units", "source_sha256": sha256_file(svg_path),
+                    "target_element_map": mapping, "canvas": canvas, "labels": labels}
+
+        # Package self-tests deliberately mock the executor; harness performs real Edge.
+        globals()["measure_svg_text"] = mock_verify_measure
+
         def write_edited(content):
             with open(edited_svg, "w", encoding="utf-8") as handle:
                 handle.write(content)
@@ -1194,12 +1879,50 @@ def _self_test():
         del mapped["labels"]  # Real DOM text/language, not observation declarations, drive map mode.
         mapped_report = verify_plan(plan, mapped)
         assert mapped_report["pass"], mapped_report
-        assert all(box["source"] == "svg_data_bbox" for box in mapped_report["derived_label_boxes"])
-        anchor_check = next(check for check in mapped_report["artifact_checks"]
-                            if check["name"] == "svg_data_bbox_anchors")
-        assert anchor_check["pass"] and anchor_check["measured"]["renderer_computed"] is False
+        assert all(box["source"] == "renderer_measurement" for box in mapped_report["derived_label_boxes"])
+        renderer_check = next(check for check in mapped_report["artifact_checks"]
+                              if check["name"] == "renderer_measurement")
+        assert renderer_check["pass"] and renderer_check["measured"]["executed_by_verify"] is True
+
+        # Inline renderer evidence is schema/hash/canvas checked and supersedes
+        # deliberately overlapping Agent boxes. This is a mock verification fixture;
+        # the self-test itself does not claim to have launched a browser.
+        renderer_observed = json.loads(json.dumps(mapped))
+        renderer_observed["label_boxes"] = [
+            {"id": "title", "x": 5, "y": 5, "width": 180, "height": 80, "font_size": 20},
+            {"id": "axis", "x": 5, "y": 5, "width": 180, "height": 80, "font_size": 20},
+        ]
+        renderer_observed["renderer_measurement"] = {
+            "status": "success", "executed": True, "renderer_computed": True,
+            "browser_path": "mock-browser-selftest", "user_agent": "mock renderer fixture",
+            "coordinate_space": "svg_user_units", "source_sha256": sha256_file(edited_svg),
+            "target_element_map": {"title": "title", "axis": "axis"},
+            "canvas": {"x": 0, "y": 0, "width": 200, "height": 100},
+            "labels": [
+                {"plan_id": "title", "id": "title", "x": 5, "y": 5, "width": 90, "height": 15, "font_size": 10},
+                {"plan_id": "axis", "id": "axis", "x": 105, "y": 60, "width": 80, "height": 15, "font_size": 10},
+            ],
+        }
+        renderer_report = verify_plan(plan, renderer_observed)
+        assert renderer_report["pass"], renderer_report
+        assert all(box["source"] == "renderer_measurement" for box in renderer_report["derived_label_boxes"])
+        assert next(check for check in renderer_report["artifact_checks"]
+                    if check["name"] == "label_box_overlap")["measured"]["renderer_computed"] is True
 
         failures = 0
+        wrong_hash = json.loads(json.dumps(renderer_observed))
+        wrong_hash["renderer_measurement"]["source_sha256"] = "0" * 64
+        wrong_hash_report = verify_plan(plan, wrong_hash)
+        assert wrong_hash_report["pass"], wrong_hash_report  # Supplied hash is informational only.
+        assert next(check for check in wrong_hash_report["artifact_checks"]
+                    if check["name"] == "renderer_measurement")["measured"]["executed_by_verify"] is True
+        globals()["measure_svg_text"] = lambda *args, **kwargs: (_ for _ in ()).throw(MeasurementError("selftest execution failure"))
+        failed_execution = verify_plan(plan, renderer_observed)
+        assert not failed_execution["pass"]
+        assert not next(check for check in failed_execution["artifact_checks"]
+                        if check["name"] == "renderer_measurement")["pass"]
+        globals()["measure_svg_text"] = mock_verify_measure
+        failures += 1
         legacy = json.loads(json.dumps(observed))
         del legacy["target_element_map"]
         legacy_report = verify_plan(plan, legacy)
@@ -1245,19 +1968,18 @@ def _self_test():
         reject_svg(clean_svg.replace("font-size='10' data-bbox='5,5,90,15'",
                                     "font-size='10' display='inline' style='display:none' data-bbox='5,5,90,15'"),
                    "svg_target_text_dom")
-        reject_svg(clean_svg.replace("x='10' y='10'", "x='180' y='10'"), "svg_data_bbox_anchors")
-        reject_svg(clean_svg.replace("x='10' y='10' ", ""), "svg_data_bbox_anchors")
-        duplicate = reject_svg(clean_svg.replace("x='110' y='65'", "x='10' y='10'"),
-                               "svg_data_bbox_anchors")
-        duplicate_check = next(check for check in duplicate["artifact_checks"]
-                               if check["name"] == "svg_data_bbox_anchors")
-        assert duplicate_check["measured"]["duplicate_anchor_pairs"]
-        reject_svg(clean_svg.replace("x='10' y='10'", "x='bad' y='10'"), "svg_data_bbox_anchors")
+        # data-bbox/x-y declarations are informational; fresh mocked boxes remain authoritative.
+        write_edited(clean_svg.replace("x='10' y='10'", "x='bad' y='10'"))
+        declaration_report = verify_plan(plan, observed)
+        assert declaration_report["pass"], declaration_report
+        assert all(box["source"] == "renderer_measurement" for box in declaration_report["derived_label_boxes"])
         write_edited(clean_svg)
+        globals()["measure_svg_text"] = real_measure_svg_text
         print(json.dumps({"ok": True, "exact_comparison": True, "failing_cases_detected": failures,
                           "target_element_map_required": True, "target_element_map_dom": True,
-                          "inline_style_precedence": True, "svg_data_bbox_boxes": True,
-                          "svg_data_bbox_anchors": True, "renderer_bbox_computed": False,
+                          "inline_style_precedence": True, "supplied_boxes_informational": True,
+                          "verify_reexecutes_measurement": True, "executor_failure_detected": True,
+                          "renderer_bbox_computed_by_selftest": False,
                           "translation_performed": False, "ocr_performed": False}, ensure_ascii=False, indent=2))
     return 0
 
@@ -1272,6 +1994,13 @@ def main(argv=None):
     verify.add_argument("--plan", required=True)
     verify.add_argument("--observed", required=True)
     verify.add_argument("--out", required=True, help="label_audit.json path")
+    measure = sub.add_parser("measure-svg", help="measure mapped SVG text with a real headless Chrome/Edge/Chromium")
+    measure.add_argument("--svg", required=True, help="existing edited SVG; opened read-only")
+    source = measure.add_mutually_exclusive_group(required=True)
+    source.add_argument("--plan", help="plan JSON containing target_element_map or per-label element_id")
+    source.add_argument("--map", help="target_element_map JSON or direct plan-id -> SVG-element-id object")
+    measure.add_argument("--out", required=True, help="renderer measurement JSON path")
+    measure.add_argument("--browser", help="optional browser executable path/name; otherwise auto-detect")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1281,9 +2010,11 @@ def main(argv=None):
             return command_plan(args)
         if args.command == "verify":
             return command_verify(args)
-        parser.error("use plan, verify, or --self-test")
+        if args.command == "measure-svg":
+            return command_measure(args)
+        parser.error("use plan, verify, measure-svg, or --self-test")
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc), "translation_performed": False}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": False, "error": str(exc), "translation_performed": False}, ensure_ascii=True, indent=2))
         return 2
 
 
