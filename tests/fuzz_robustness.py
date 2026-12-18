@@ -923,8 +923,10 @@ def run_export(work):
                       and (out_dir / config["file_name"]).is_file())
                 error = None if ok else "accepted export boundary did not produce its claimed artifact"
             else:
-                preflight_required = mode not in ("output-file", "preflight-directory")
+                preflight_required = mode not in ("output-file", "preflight-directory", "readonly")
                 ok = honest_failure and (preflight is not None or not preflight_required)
+                if mode == "readonly" and preflight is None:
+                    ok = ok and not (out_dir / config["file_name"]).exists()
                 error = None if ok else "invalid export input did not yield finite honest failed JSON"
             observed = {"rc": call["rc"], "preflight_written": preflight is not None,
                         "all_pass": report.get("all_pass"), "errors": len(evidence.get("errors") or [])}
