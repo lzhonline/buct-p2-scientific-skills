@@ -39,7 +39,7 @@ def run_one(results, label, python_exe, script, tmp_root):
     combined = (proc.stdout + "\n" + proc.stderr).strip()
     lines = [line for line in combined.splitlines() if line.strip()]
     results.append({"name": label, "exit": proc.returncode,
-                    "tail": lines[-40:]})
+                    "tail": lines[-120:]})
     return proc.returncode == 0
 
 

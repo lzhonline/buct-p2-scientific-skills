@@ -100,7 +100,7 @@ def record(case_id, family, kind, ok, observed, error=None, distorted=True):
         "observed": observed,
     }
     if error:
-        item["error"] = short(error, 600)
+        item["error"] = short(error, 4000)
     return item
 
 
@@ -1265,7 +1265,7 @@ def parent_main(full=False):
                                            timeout=timeout, check=False, shell=False)
                 if completed.returncode != 0:
                     raise ValueError("worker rc=%s stderr=%s" %
-                                     (completed.returncode, short(completed.stderr)))
+                                     (completed.returncode, short(completed.stderr, 4000)))
                 payload = strict_json(completed.stdout)
                 cases = payload.get("cases")
                 if payload.get("family") != family or not isinstance(cases, list):
