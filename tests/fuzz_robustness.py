@@ -895,9 +895,13 @@ def run_export(work):
         elif mode == "readonly":
             out_dir.mkdir()
             os.chmod(out_dir, 0o444)
-        call = call_main(export, [str(config_path), str(case_script), str(out_dir)])
-        if mode == "readonly":
-            os.chmod(out_dir, 0o666)
+        try:
+            call = call_main(export, [str(config_path), str(case_script), str(out_dir)])
+        finally:
+            if mode == "readonly":
+                # Directories need execute/traverse permission on POSIX. 0o666
+                # would leave the cleanup path itself inaccessible on Linux.
+                os.chmod(out_dir, 0o755)
         preflight_path = out_dir / "preflight.json"
         try:
             if call["exception"]:
